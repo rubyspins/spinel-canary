@@ -98,10 +98,9 @@ module Canary
     raise "stale proposals" unless repos == expected
     url = "https://github.com/#{REPO}/actions/runs/#{ENV.fetch('GITHUB_RUN_ID')}"
     repos.each { |repo| promote(repo,s,state,url) }
-    if (repos - ["spinel"]).any?
-      state["repinned"] = Time.now.to_i
-      save_state(state)
-    end
+    state["proposed"] = state.dig("candidate","sha") if repos.include?("spinel")
+    state["repinned"] = Time.now.to_i if (repos - ["spinel"]).any?
+    save_state(state)
   end
 end
 

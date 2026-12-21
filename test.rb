@@ -190,3 +190,26 @@ class PreviewTest < Minitest::Test
     assert_equal "true", config.dig("jobs","summary","steps").last.dig("env","MANUAL")
   end
 end
+
+class RollingTest < Minitest::Test
+  def test_existing_pr_is_refreshed
+    calls = []
+    api = Canary.dup
+    api.define_singleton_method(:capture) do |*args|
+      calls << args
+      "27"
+    end
+    api.save_pr("rubyspins/spinel","master","canary/upstream","Sync","url")
+    assert_equal %w[gh pr edit 27], calls.last.first(4)
+    assert_includes calls.first, "canary/upstream"
+  end
+
+  def test_no_repeat_on_unchanged_snapshot
+    s = {"fork"=>"a","upstream"=>"b"}
+    state = {"started"=>0,"validated"=>true,"successful"=>["x","y"],"repinned"=>200_000,"proposed"=>"c"}
+    %w[baseline candidate].each do |lane|
+      state[lane] = {"key"=>Canary.key(s,lane),"complete"=>true,"green"=>true,"sha"=>lane=="baseline" ? "a" : "c"}
+    end
+    assert_empty Canary.proposals(state,s,200_100)
+  end
+end

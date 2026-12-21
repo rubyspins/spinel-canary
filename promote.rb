@@ -13,7 +13,8 @@ module Canary
   def self.proposals(state, snapshot, now, force: false)
     return [] unless eligible?(state,snapshot,now)
     list = []
-    if state.dig("candidate","green") && state.dig("candidate","sha") != snapshot["fork"]
+    if state.dig("candidate","green") && state.dig("candidate","sha") != snapshot["fork"] &&
+       state["proposed"] != state.dig("candidate","sha")
       list << "spinel"
     end
     if state.dig("baseline","green") && state.dig("baseline","sha") == snapshot["fork"] &&
@@ -21,6 +22,12 @@ module Canary
       list.concat(GEMS.select { |_,row| row["pin"] }.keys)
     end
     list
+  end
+
+  def self.save_pr(target, base, branch, title, url)
+    number = capture("gh","pr","list","-R",target,"--base",base,"--head",branch,"--json","number","--jq",".[0].number // empty")
+    args = number.empty? ? ["create","--base",base,"--head",branch] : ["edit",number]
+    capture("gh","pr",*args,"-R",target,"--title",title,"--body","Verified in [the downstream matrix](#{url}). Review and merge manually.")
   end
 
   def self.rolling(repo, branch, base, sha, title, url)
@@ -37,9 +44,7 @@ module Canary
              "GIT_CONFIG_VALUE_0"=>"AUTHORIZATION: basic #{auth}"}
       capture(env, "git", "push", "--force-with-lease=refs/heads/#{branch}:#{old}", remote, "#{sha}:refs/heads/#{branch}")
     end
-    number = capture("gh","pr","list","-R",target,"--base",base,"--head",branch,"--json","number","--jq",".[0].number // empty")
-    args = number.empty? ? ["create","--base",base,"--head",branch] : ["edit",number]
-    capture("gh","pr",*args,"-R",target,"--title",title,"--body","Verified in [the downstream matrix](#{url}). Review and merge manually.")
+    save_pr(target, base, branch, title, url)
   end
 
   def self.promote(repo, snapshot, state, url)
