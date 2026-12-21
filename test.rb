@@ -25,3 +25,45 @@ class MatrixTest < Minitest::Test
     end
   end
 end
+
+require_relative "revisions"
+class RevisionTest < Minitest::Test
+  def test_skip
+    s = {"fork"=>"a", "upstream"=>"b", "gems"=>{"spin-jobs"=>"one"}}
+    state = Canary.pending(s, {}).to_h { |l| [l, {"key"=>Canary.key(s,l), "complete"=>true}] }
+    assert_empty Canary.pending(s, state)
+    assert_equal ["candidate"], Canary.pending(s.merge("upstream"=>"c"), state)
+    assert_equal 2, Canary.pending(s.merge("config"=>"next"), state).size
+    assert_equal 2, Canary.pending(s.merge("gems"=>{}), state).size
+    state["baseline"]["complete"] = false
+    assert_equal ["baseline"], Canary.pending(s, state)
+  end
+
+  def test_merge
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        git = ->(*args) { Canary.capture("git", *args) }
+        git.call("init", "-q")
+        git.call("config", "user.name", "Test")
+        git.call("config", "user.email", "test@example.org")
+        commit = lambda do |file, value|
+          File.write(file, value)
+          git.call("add", file)
+          git.call("commit", "-qm", value)
+          git.call("rev-parse", "HEAD")
+        end
+        base = commit.call("a","base")
+        fork = commit.call("a","fork")
+        git.call("checkout","-q",base)
+        good = commit.call("b","other")
+        merged = Canary.merge(fork, good)
+        assert_equal merged, Canary.merge(fork, good)
+        assert_equal fork, Canary.merge(fork, base)
+        assert_equal "#{fork} #{good}", git.call("show","-s","--format=%P",merged)
+        bad = commit.call("a","different")
+        assert_raises(Canary::Conflict) { Canary.merge(fork, bad) }
+        assert_equal bad, git.call("rev-parse","HEAD")
+      end
+    end
+  end
+end
