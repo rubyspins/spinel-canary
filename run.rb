@@ -67,7 +67,7 @@ module Canary
   end
 
   def self.report(s, lanes)
-    state = load_state
+    state = ENV["MANUAL"] == "true" ? {} : load_state
     now = Time.now.to_i
     state["started"] ||= now
     url = "https://github.com/#{REPO}/actions/runs/#{ENV.fetch('GITHUB_RUN_ID')}"

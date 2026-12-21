@@ -182,3 +182,11 @@ class DiagnosticTest < Minitest::Test
     refute Canary.expected?("855c5f0196","spin-jobs",[result])
   end
 end
+
+class PreviewTest < Minitest::Test
+  def test_read_only
+    config = YAML.safe_load_file(".github/workflows/preview.yml")
+    assert_equal({"contents"=>"read"}, config.fetch("permissions"))
+    assert_equal "true", config.dig("jobs","summary","steps").last.dig("env","MANUAL")
+  end
+end
