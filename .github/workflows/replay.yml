@@ -1,6 +1,8 @@
 name: Historical regressions
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
   pull_request:
     paths: [replay.rb, build.rb, check.rb, matrix.yml, .github/workflows/test.yml, .github/workflows/replay.yml]
 permissions:

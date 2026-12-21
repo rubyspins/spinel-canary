@@ -5,7 +5,7 @@ case "$PROJECT" in
     sudo apt-get update
     sudo apt-get install -y libvips-dev ffmpeg poppler-utils libsqlite3-dev ;;
   spinoff)
-    sudo systemctl start postgresql
+    sudo service postgresql start
     sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE USER spinoff WITH PASSWORD 'spinoff'"
     sudo -u postgres createdb -O spinoff spinoff_test ;;
   spin-storage)

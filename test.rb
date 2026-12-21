@@ -161,3 +161,14 @@ class PromotionTest < Minitest::Test
     assert_equal 11, Canary.proposals(state,s,t,force:true).size
   end
 end
+
+require_relative "run"
+class WorkflowTest < Minitest::Test
+  def test_workflow
+    workflow = YAML.safe_load_file(".github/workflows/hourly.yml")
+    assert_equal "17 * * * *", workflow.fetch("on").fetch("schedule").first.fetch("cron")
+    assert_equal "read", workflow.dig("permissions","contents")
+    refute_includes File.read(".github/workflows/test.yml"), "secrets."
+    refute_includes File.read(".github/workflows/test.yml"), "contents: write"
+  end
+end
