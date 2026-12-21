@@ -26,7 +26,36 @@ module Canary
     file = File.join(dir, path)
     source = File.read(file)
     raise "expected one pin in #{path}" unless source.scan(pattern).one?
+    old = source[pattern]
     File.write(file, source.sub(pattern, sha))
-    path
+    paths = [path]
+    # Road checks the literal compiler revision in CLI output. Change only
+    # that field, leaving every other character of the expected output alone.
+    update = lambda do |relative, &block|
+      full = File.join(dir, relative)
+      next unless File.file?(full)
+      before = File.read(full)
+      after = block.call(before)
+      next if before == after
+      File.write(full, after)
+      paths << relative
+    end
+    case repo
+    when "spin-road"
+      update.call("probes/expected/rack_middleware_warning.txt") do |text|
+        text.gsub("not the pinned #{old[0,12]})", "not the pinned #{sha[0,12]})")
+      end
+      update.call("DEVELOPING.md") do |text|
+        text.gsub(old,sha).gsub("/spinel/tree/#{old[0,10]}", "/spinel/tree/#{sha[0,10]}")
+      end
+    when "spinoff"
+      update.call("docs/contract.md") do |text|
+        text.gsub(/^Spinoff CI uses Spinel `\h{10,40}`/, "Spinoff CI uses Spinel `#{sha[0,10]}`")
+      end
+      update.call("DEVELOPING.md") do |text|
+        text.gsub("Spinoff’s CI revision", "the previously tested Spinel revision")
+      end
+    end
+    paths
   end
 end

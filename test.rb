@@ -213,3 +213,37 @@ class RollingTest < Minitest::Test
     assert_empty Canary.proposals(state,s,200_100)
   end
 end
+
+class PinFixtureTest < Minitest::Test
+  def test_road_repin_includes_the_expected_diagnostic
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(%w[lib/road probes/expected build/rbs])
+        old = "a"*40
+        File.write("lib/road/version.rb", "  SPINEL = \"#{old}\"\n")
+        fixture = "probes/expected/rack_middleware_warning.txt"
+        File.write(fixture, "a warning (not the pinned #{old[0,12]})\n#{old}\n")
+        File.write("DEVELOPING.md", "#{old} /spinel/tree/#{old[0,10]}")
+        paths = Canary.repin("spin-road",dir,"b"*40)
+        assert_equal ["lib/road/version.rb",fixture,"DEVELOPING.md"], paths
+        assert_equal "a warning (not the pinned bbbbbbbbbbbb)\n#{old}\n", File.read(fixture)
+        assert_includes File.read("DEVELOPING.md"), "/spinel/tree/bbbbbbbbbb"
+        File.write("build/rbs/road-road.build.log","Hash, which no conversion keeps\n")
+        assert_match(/Hash/, Canary.road_errors("bin/probe --rbs").join)
+        assert_empty Canary.road_errors("bin/probe")
+      end
+    end
+  end
+
+  def test_contract_preserves_dated_results
+    Dir.mktmpdir do |dir|
+      Dir.chdir(dir) do
+        FileUtils.mkdir_p(%w[.github/workflows docs])
+        File.write(".github/workflows/ci.yml", "  SPINEL_REV: #{"a"*40}\n")
+        File.write("docs/contract.md","Spinoff CI uses Spinel `cccccccccc` for these checks.\nChecked on cccccccccc.")
+        Canary.repin("spinoff",dir,"b"*40)
+        assert_equal "Spinoff CI uses Spinel `bbbbbbbbbb` for these checks.\nChecked on cccccccccc.",File.read("docs/contract.md")
+      end
+    end
+  end
+end

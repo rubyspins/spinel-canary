@@ -63,11 +63,11 @@ module Canary
           Dir.chdir(repo) do
             raise "stale downstream" unless capture("git","rev-parse","HEAD") == snapshot.fetch("gems").fetch(repo)
             base = capture("git","branch","--show-current")
-            path = repin(repo,".",snapshot.fetch("fork"))
-            next if system("git","diff","--quiet","--",path)
+            paths = repin(repo,".",snapshot.fetch("fork"))
+            next if system("git","diff","--quiet","--",*paths)
             title = "Pin Spinel to #{snapshot['fork'][0,10]}"
             capture("git","-c","user.name=RubySpins","-c","user.email=github-actions[bot]@users.noreply.github.com",
-                    "commit","-qm",title,"--",path)
+                    "commit","-qm",title,"--",*paths)
             rolling(repo,"canary/spinel",base,capture("git","rev-parse","HEAD"),title,url)
           end
         end

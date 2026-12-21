@@ -24,6 +24,16 @@ module Canary
     (errors.empty? ? lines.last(8) : errors.first(8)).join[0,1600]
   end
 
+  def self.road_errors(cmd)
+    directory = cmd.end_with?("--rbs") ? "build/rbs" : "build"
+    Dir.glob("#{directory}/*.build.log").each do |file|
+      next if File.symlink?(file)
+      errors = File.foreach(file).grep(/no conversion|error:|--strict-rbs:/i)
+      return errors.first(8) unless errors.empty?
+    end
+    []
+  end
+
   def self.exercise(repo, snapshot, sha)
     row = GEMS.fetch(repo)
     results = []
@@ -53,6 +63,11 @@ module Canary
             excerpt = ""
             unless ok
               lines = File.read(log, nil, offset).scrub.lines
+              if repo == "spin-road"
+                details = road_errors(cmd)
+                File.open(log,"a") { |io| io.puts details }
+                lines = details + lines
+              end
               excerpt = diagnostic(lines)
               warn excerpt
             end
