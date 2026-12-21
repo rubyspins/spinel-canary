@@ -67,3 +67,11 @@ class RevisionTest < Minitest::Test
     end
   end
 end
+
+require_relative "build"
+class BuildTest < Minitest::Test
+  def test_reject_bad_input
+    assert_raises(RuntimeError) { Canary.prepare({"fork"=>"-x"}, "baseline") }
+    assert_raises(RuntimeError) { Canary.verify(".", "0"*40) }
+  end
+end
