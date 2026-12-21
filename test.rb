@@ -108,3 +108,34 @@ class ReplayTest < Minitest::Test
     refute Canary.expected?("73b9ab8a38", "spinoff", [failure])
   end
 end
+
+require_relative "report"
+class ReportTest < Minitest::Test
+  def test_recovery
+    state = {}
+    snap = {"fork"=>"a"*40,"upstream"=>"b"*40,"gems"=>{"spin-jobs"=>"c"*40}}
+    rows = Canary.collect(snap, "baseline", "missing")
+    refute Canary.reduce(state, snap,"baseline",rows)["complete"]
+    rows.each_value { |r| r.replace(["pass",nil,snap["fork"]]) }
+    key = ["ubuntu-24.04","spin-jobs","bin/verify"]
+    rows[key] = ["pass",nil,snap["fork"]]
+    Canary.reduce(state,snap,"baseline",rows)
+    calls = []
+    api = ->(*args) { calls << args; 17 }
+    rows[key] = ["failure","oops at 23 password=hello",snap["fork"]]
+    2.times do
+      Canary.reduce(state,snap,"candidate",rows)
+      Canary.issues(state,"url",api)
+    end
+    assert_equal 1, calls.size
+    assert_match(/Compiler regression/, calls.first[1])
+    refute_includes calls.first[2], "hello"
+    rows[key][1] = "oops at 55"
+    Canary.reduce(state,snap,"candidate",rows)
+    Canary.issues(state,"url",api)
+    rows[key][0] = "pass"
+    Canary.reduce(state,snap,"candidate",rows)
+    Canary.issues(state,"url",api)
+    assert_equal "closed", calls.last.last
+  end
+end
