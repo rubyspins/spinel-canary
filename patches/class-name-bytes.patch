@@ -1,0 +1,156 @@
+diff --git a/src/codegen_call_class.c b/src/codegen_call_class.c
+index b315d366fef2af2aaf48bf81590d9a784338ec8c..c3d40e5a6d710d2432401cf250a41164bbe967f5 100644
+--- a/src/codegen_call_class.c
++++ b/src/codegen_call_class.c
+@@ -7965,29 +7965,44 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+      receiving class rides in (cmethod_takes_self_cls) resolve the name at run
+      time rather than folding the defining class's. */
+   /* bare `name` inside a class method body -> the class name */
+-  if (argc == 0 && (recv < 0 ? is_class_name_name(name) :
+-      (is_name_reader(name) &&
+-       nt_kind(nt, recv) == NK_SelfNode &&
+-       !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))) {   /* a singleton class's is its own */
++  if (argc == 0 && call_is_cmethod_class_name(c, id)) {
+     Scope *encl = comp_scope_of(c, id);
+-    if (encl && encl->is_cmethod && encl->class_id >= 0 &&
+-        cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0) {
+-      if (cmethod_takes_self_cls(c, encl))
+-        buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
+-      else if (comp_class_anonymous(c, encl->class_id))
+-        buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
+-      else {
+-        /* the Ruby-visible name: the enclosing path, with any collision
+-           qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
+-        const char *qn9 = class_ruby_name(c, encl->class_id);
+-        buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
+-      }
+-      return 1;
++    if (cmethod_takes_self_cls(c, encl))
++      buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
++    else if (comp_class_anonymous(c, encl->class_id))
++      buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
++    else {
++      /* the Ruby-visible name: the enclosing path, with any collision
++         qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
++      const char *qn9 = class_ruby_name(c, encl->class_id);
++      buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
+     }
++    return 1;
+   }
+   return 0;
+ }
+ 
++/* `name`, or self.name / self.to_s / self.inspect, in a class method body
++   with no class method of that name: codegen answers the class's name as
++   bytes (sp_class_name_or_nil, or a literal), never a String handle, even
++   where the plan took the call for a dispatch over the program's own
++   instance methods of that name (an implicit self typed as a boxed value). */
++int call_is_cmethod_class_name(Compiler *c, int id) {
++  const NodeTable *nt = c->nt;
++  if (id < 0 || nt_kind(nt, id) != NK_CallNode) return 0;
++  const char *name = nt_str(nt, id, "name");
++  int recv = nt_ref(nt, id, "receiver"), argc = 0;
++  call_args(nt, id, &argc);
++  if (!name || argc != 0) return 0;
++  if (recv < 0 ? !is_class_name_name(name) :
++      !(is_name_reader(name) && nt_kind(nt, recv) == NK_SelfNode &&
++        !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))   /* a singleton class's is its own */
++    return 0;
++  Scope *encl = comp_scope_of(c, id);
++  return encl && encl->is_cmethod && encl->class_id >= 0 &&
++         cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0;
++}
++
+ static int emit_root_reopen_call_plain(Compiler *c, int id, Buf *b, const NodeTable *nt, int recv, int ci, int mi);
+ /* A call a visibility cell guards (CallPlan.vis_cell): main's def, which the lookup binds where
+    its visibility only the run tells, runs unless the cell holds private, where the call
+diff --git a/src/codegen_internal.h b/src/codegen_internal.h
+index 096b2a235f1915e7b2f2ffaa6cba52524d04b650..6d2a76177e030bbe83fa3e0efeaf13833001424b 100644
+--- a/src/codegen_internal.h
++++ b/src/codegen_internal.h
+@@ -954,6 +954,7 @@ extern CgFaceLive g_face_live;
+    the value in g_method_pr_var; a returning proc's body longjmps to the home
+    frame named by g_proc_return_home (a C expr reading the proc's capture). */
+ int cmethod_takes_self_cls(Compiler *c, const Scope *s);
++int call_is_cmethod_class_name(Compiler *c, int id);   /* codegen_call_class.c */
+ /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
+ void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
+ const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);
+diff --git a/src/repr.c b/src/repr.c
+index 9feca6ebb54cfc7046f7d3ff1265e4d804ba9c43..0087c5241a330c57285dcd2709afa8c9e5775b74 100644
+--- a/src/repr.c
++++ b/src/repr.c
+@@ -1109,6 +1109,7 @@ int repr_native_call_handle(Compiler *c, int v) {
+       !repr_boxed_call_no_user_arm(c, v))
+     return repr_target_answers_handle(c, reopen.mi, t);
+   if (!ty_is_string(t)) return 0;
++  if (k == NK_CallNode && call_is_cmethod_class_name(c, v)) return 0;
+   if (k == NK_CallNode) {
+     if (cplan_builtin_handle_row(c, v)) return 1;
+     if (repr_env_string_handle(c, v) || strbuf_io_outbuf(c, v) >= 0) return 1;
+diff --git a/test/cmethod_bare_name_in_interpolation.rb b/test/cmethod_bare_name_in_interpolation.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b2ddfd8093bb74f323704d0747c89d1a3b231e7
+--- /dev/null
++++ b/test/cmethod_bare_name_in_interpolation.rb
+@@ -0,0 +1,49 @@
++# A bare `name` in a class method answers the class's name as bytes
++# (sp_class_name_or_nil), never a String handle. Here self is a boxed class
++# value (each model of an Array nothing typed), so the call's plan is a
++# dispatch over the program's own instance methods called name (Dialect's,
++# the bundled sqlite3's): interpolated beside a ternary of literals, the
++# handle it was taken for was a const char * in an sp_String * slot.
++require "sqlite3" if defined?(NO_SUCH_SQLITE)
++
++class Dialect
++  def name = "sqlite"
++
++  def each(db, *values, &block)
++    db.each_row(@sql, values, &block)
++  end
++end
++
++class Model
++  def self.seen = (@seen ||= [])
++  def self.models = Model.seen.reject { |model| model.table_name.nil? }
++  def self.table_name = @table_name
++  def self.problems = Model.models.flat_map { |model| model.schema_problems }
++
++  def self.schema_problems
++    actual = { "id" => { "notnull" => 1 } }
++    found = []
++    { "id" => true, "title" => false }.each do |column, null|
++      row = actual[column]
++      if row.nil?
++        found << "#{name}: #{column} missing"
++      elsif (row["notnull"] == 0) != null
++        found << "#{name}: #{column} #{row["notnull"] == 1 ? "may not" : "may"} be null"
++      end
++    end
++    found
++  end
++end
++
++class Record < Model
++end
++
++puts Dialect.new.name
++p Model.problems
++puts Record.schema_problems
++
++class Named
++  def self.name = "custom"
++  def self.label = "#{name}/#{self.name}"
++end
++puts Named.label
+diff --git a/test/cmethod_bare_name_in_interpolation.rb.expected b/test/cmethod_bare_name_in_interpolation.rb.expected
+new file mode 100644
+index 0000000000000000000000000000000000000000..8d23b5f2178b102336a6a9248e7424b63793e397
+--- /dev/null
++++ b/test/cmethod_bare_name_in_interpolation.rb.expected
+@@ -0,0 +1,5 @@
++sqlite
++[]
++Record: id may not be null
++Record: title missing
++custom/custom

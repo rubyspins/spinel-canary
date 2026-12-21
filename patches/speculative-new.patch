@@ -1,0 +1,103 @@
+diff --git a/mk/test.mk b/mk/test.mk
+index fd10b450062be586c5c10d9469591b80e04679d0..7644279fe0daaaedb85d7c766438457bd5300a3b 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -3127,6 +3127,17 @@ build/rbs-seed-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_T
+ 	  cmp -s "$$tmp/sro.out" test/rbs-seed/strict_rbs_ok.expected || { echo "rbs-seed-test: FAIL (strict_rbs_ok output mismatch)"; diff -u test/rbs-seed/strict_rbs_ok.expected "$$tmp/sro.out" || true; ok=0; }; \
+ 	else echo "rbs-seed-test: FAIL (strict_rbs_ok: failed under --strict-rbs)"; sed -n 1,10p "$$tmp/sro.err" "$$tmp/sro.cc"; ok=0; fi; \
+ 	;; \
++	strict_rbs_dynamic_new) \
++	if $(SPINEL) test/rbs-seed/strict_rbs_dynamic_new.rb --rbs test/rbs-seed/sig --strict-rbs \
++	     -o "$$tmp/sdn" >"$$tmp/sdn.err" 2>&1; then \
++	  "$$tmp/sdn" > "$$tmp/sdn.out" 2>/dev/null && \
++	  cmp -s "$$tmp/sdn.out" test/rbs-seed/strict_rbs_dynamic_new.expected || { echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new output mismatch)"; ok=0; }; \
++	else echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: --strict-rbs refused a speculative dynamic new)"; sed -n 1,5p "$$tmp/sdn.err"; ok=0; fi; \
++	sed 's/StrictDynNewJob.new(7)/StrictDynNewJob.new("bad")/' test/rbs-seed/strict_rbs_dynamic_new.rb > "$$tmp/direct.rb"; \
++	if $(SPINEL) "$$tmp/direct.rb" --rbs test/rbs-seed/sig --strict-rbs -c -o "$$tmp/direct.c" > "$$tmp/direct.err" 2>&1 || \
++	   ! grep -q 'parameter id of initialize is declared Integer but this call passes String' "$$tmp/direct.err"; then \
++	  echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: direct contradiction went undiagnosed)"; ok=0; fi; \
++	;; \
+ 	strict_rbs_contradictions) \
+ 	if $(SPINEL) test/rbs-seed/strict_rbs_contradictions.rb --rbs test/rbs-seed/sig --strict-rbs \
+ 	     -c --no-line-map -o "$$tmp/src.c" >"$$tmp/src.out" 2>&1; then \
+diff --git a/src/analyze_rbs.c b/src/analyze_rbs.c
+index 528ed6e4804823c94275eefbe9fa3d25c87d769f..d949ed41fac46c80d10506ea7abecefab3447ebb 100644
+--- a/src/analyze_rbs.c
++++ b/src/analyze_rbs.c
+@@ -2892,6 +2892,23 @@ static int seed_call_target_strict(Compiler *c, int id, const char *name) {
+   return -1;
+ }
+ 
++/* A computed class's new binds its arguments to every compatible
++   initializer. Only a call that actually selects this class can contradict
++   its seed. Direct calls remain subject to the checks below. */
++static int speculative_new_widening(Compiler *c, const LocalVar *lv) {
++  const NodeTable *nt = c->nt;
++  int w = lv->why.node;
++  if (w < 0) return 0;
++  for (int id = an_calls_named_first(c, "new"); id >= 0; id = an_calls_named_next(id)) {
++    int recv = nt_ref(nt, id, "receiver");
++    if (recv < 0 || nt_is_const_ref_kind(nt_kind(nt, recv)) || nt_kind(nt, recv) == NK_SelfNode) continue;
++    int argc = 0; const int *argv = nt_call_args(nt, id, &argc);
++    for (int a = 0; a < argc; a++)
++      if (argv[a] == w) return seed_call_target_strict(c, id, "new") < 0;
++  }
++  return 0;
++}
++
+ typedef struct { int cid; const char *nm; } StrictIvarMark;
+ 
+ static void strict_ivar_mark_add(StrictIvarMark **marks, int *nmarks, int cid, const char *nm) {
+@@ -3321,7 +3338,8 @@ static void strict_rbs_check_calls(Compiler *c) {
+           rbs_state(c)->seed_bad = 1;
+         }
+       }
+-      if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i])) {
++      if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i]) &&
++          !(m->name && sp_streq(m->name, "initialize") && !m->is_cmethod && speculative_new_widening(c, lv))) {
+         const char *file = NULL; int ln = 0;
+         seed_node_loc(nt, m->def_node, &file, &ln);
+         fprintf(stderr,
+diff --git a/test/rbs-seed/sig/strict_rbs_dynamic_new.rbs b/test/rbs-seed/sig/strict_rbs_dynamic_new.rbs
+new file mode 100644
+index 0000000000000000000000000000000000000000..28802f5b28fdd436cdb6934972e36ae747965ad7
+--- /dev/null
++++ b/test/rbs-seed/sig/strict_rbs_dynamic_new.rbs
+@@ -0,0 +1,4 @@
++class StrictDynNewJob
++  attr_reader id: Integer
++  def initialize: (Integer id, ?up: untyped) ?{ () -> void } -> void
++end
+diff --git a/test/rbs-seed/strict_rbs_dynamic_new.expected b/test/rbs-seed/strict_rbs_dynamic_new.expected
+new file mode 100644
+index 0000000000000000000000000000000000000000..7f8f011eb73d6043d2e6db9d2c101195ae2801f2
+--- /dev/null
++++ b/test/rbs-seed/strict_rbs_dynamic_new.expected
+@@ -0,0 +1 @@
++7
+diff --git a/test/rbs-seed/strict_rbs_dynamic_new.rb b/test/rbs-seed/strict_rbs_dynamic_new.rb
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc8a1a5acb61c60ba851e23e27990dacefc11a78
+--- /dev/null
++++ b/test/rbs-seed/strict_rbs_dynamic_new.rb
+@@ -0,0 +1,20 @@
++# spinel: rbs-seed-check
++# The bundled json's decimal_class path builds `dc.new(v)` on a class held
++# in a variable, which binds v to every initialize that takes one argument
++# (bind_dynamic_new_initializers): with the bundled sqlite3 loaded too, that
++# reaches StrictDynNewJob#initialize, seeded Integer. Should the call ever
++# reach it, the conversion raises where it runs; --strict-rbs must not
++# refuse the program over it, and the seed holds for the call that names
++# the class.
++require "sqlite3" if defined?(STRICT_DYN_NEW_SQLITE)
++require "json"
++
++class StrictDynNewJob
++  attr_reader :id
++
++  def initialize(id, up: nil, &block)
++    @id = id
++  end
++end
++
++puts StrictDynNewJob.new(7).id

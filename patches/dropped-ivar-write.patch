@@ -1,0 +1,104 @@
+diff --git a/mk/test.mk b/mk/test.mk
+index fd10b450062be586c5c10d9469591b80e04679d0..f5c53710018c7d55bf26307987494e623deff551 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -671,6 +671,14 @@ main-split-required-return-test: $(SPINEL)
+ 
+ test-run: main-split-required-return-test
+ 
++# An instance_variable_set in a file required in a dropped branch gives no
++# class a slot. One of test-run's legs.
++.PHONY: dropped-file-ivar-set-test
++dropped-file-ivar-set-test: $(SPINEL)
++	@SPINEL="$(SPINEL)" sh tools/dropped_file_ivar_set_test.sh
++
++test-run: dropped-file-ivar-set-test
++
+ test: test-pch-flags-check lib/spinel_rt_responds_generated.h $(SPINEL_TIMEOUT) cext-header-test cext-gc-test cext-exceptions-test cext-recorder-test cext-compiler-test cext-threads-test concat-repr-test
+ 	@if [ -z "$(TIMEOUT_BIN)" ]; then \
+ 	  echo "WARNING: no 'timeout'/'gtimeout' on PATH -- tests run with NO time limit."; \
+diff --git a/src/analyze_scope.c b/src/analyze_scope.c
+index 730b7eba1973e5ab4463390e3fbc6b58ef0a3a5f..93ea44eac6e8d6c302129f00a558f706db5deac2 100644
+--- a/src/analyze_scope.c
++++ b/src/analyze_scope.c
+@@ -18157,6 +18157,12 @@ static TyKind ivar_merge_with_write(TyKind slot, TyKind vt) {
+ static int infer_ivar_set_call(Compiler *c, int id, NilWrites *writes) {
+   const NodeTable *nt = c->nt;
+   int changed = 0;
++  /* A file required in a branch analysis drops never runs. Its methods are
++     never defined, so their nodes keep scope 0 and read as the top level's:
++     a C extension's ivar stub there (`r.instance_variable_set(:@sql, a0)`)
++     met an `r` that late widening boxes, and gave every class of the program
++     a boxed @sql after the parameters its readers feed were bound. */
++  if (prog_node_in_dropped_file(c, id)) return 0;
+   /* instance_variable_set(:@lit, v): CRuby creates the ivar on the spot,
+      so register a slot for a brand-new literal name in the receiver's
+      class layout (like an `@lit = v` write would), pinning the value's
+diff --git a/tools/dropped_file_ivar_set_test.sh b/tools/dropped_file_ivar_set_test.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..3f60339fce905a83b9c7effff8dc8c5c88ee2518
+--- /dev/null
++++ b/tools/dropped_file_ivar_set_test.sh
+@@ -0,0 +1,62 @@
++#!/bin/sh
++# A file required in a branch that analysis drops (`if defined?(X)`) never
++# runs: its methods are never defined, so their nodes keep scope 0. An
++# `instance_variable_set` in one (a C extension's ivar stub, as sqlite3's
++# `@sql`) is no write of the program's. It gave every class a boxed slot of
++# its name late in the analysis: a reader of that name then answered boxed,
++# and a parameter its value fed had been bound narrower, so a dispatch on a
++# boxed receiver lost the method's arm and raised NoMethodError. Checks that
++# the reader keeps its String. Run from the Spinel root.
++set -eu
++SPINEL=${SPINEL:-bin/spinel}
++mkdir -p build
++tmp=$(mktemp -d build/dropped-file-ivar-set.XXXXXX)
++trap 'rm -rf "$tmp"' EXIT HUP INT TERM
++
++cat > "$tmp/lib.rb" <<'RB'
++def stub_set(r, a0)
++  r.instance_variable_set(:@sql, a0)
++end
++RB
++cat > "$tmp/main.rb" <<'RB'
++require_relative "lib" if defined?(DROPPED_FILE_FLAG)
++
++class Ident
++  attr_reader :sql
++
++  def initialize(sql)
++    @sql = sql
++  end
++end
++
++def quote(name)
++  return name.sql if name.is_a?(Ident)
++  "\"#{name}\""
++end
++
++puts quote(Ident.new("t.id"))
++puts quote("k")
++RB
++if ! "$SPINEL" "$tmp/main.rb" -c -o "$tmp/main.c" > "$tmp/log" 2>&1; then
++  tail -n 5 "$tmp/log" >&2
++  echo "dropped-file-ivar-set-test: FAIL (main.rb did not compile)"
++  exit 1
++fi
++grep -q 'sp_String \* sp_quote(' "$tmp/main.c" || {
++  echo "dropped-file-ivar-set-test: FAIL (a dropped file's instance_variable_set boxed Ident#sql)"
++  exit 1
++}
++# The same write from a loaded file must still register and update the slot.
++cat > "$tmp/live.rb" <<'RB'
++require_relative "lib"
++class Live
++  attr_reader :sql
++end
++obj = Live.new
++stub_set(obj, "active")
++puts obj.sql
++RB
++"$SPINEL" "$tmp/live.rb" -o "$tmp/live"
++"$tmp/live" > "$tmp/out"
++grep -qx active "$tmp/out"
++echo "dropped-file-ivar-set-test: pass"

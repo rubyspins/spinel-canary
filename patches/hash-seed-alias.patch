@@ -1,0 +1,129 @@
+diff --git a/mk/test.mk b/mk/test.mk
+index fd10b450062be586c5c10d9469591b80e04679d0..2e2efe6eed25ff48e5364d9bff2893785b4172de 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -671,6 +671,14 @@ main-split-required-return-test: $(SPINEL)
+ 
+ test-run: main-split-required-return-test
+ 
++# A Hash[untyped, untyped] seed takes a String-keyed Hash the program keeps
++# filling. One of test-run's legs.
++.PHONY: rbs-untyped-hash-alias-test
++rbs-untyped-hash-alias-test: $(SPINEL)
++	@SPINEL="$(SPINEL)" sh tools/rbs_untyped_hash_alias_test.sh
++
++test-run: rbs-untyped-hash-alias-test
++
+ test: test-pch-flags-check lib/spinel_rt_responds_generated.h $(SPINEL_TIMEOUT) cext-header-test cext-gc-test cext-exceptions-test cext-recorder-test cext-compiler-test cext-threads-test concat-repr-test
+ 	@if [ -z "$(TIMEOUT_BIN)" ]; then \
+ 	  echo "WARNING: no 'timeout'/'gtimeout' on PATH -- tests run with NO time limit."; \
+diff --git a/src/analyze_rbs.c b/src/analyze_rbs.c
+index 528ed6e4804823c94275eefbe9fa3d25c87d769f..94e3338245d2e3540598d0707e869f4b4b92c327 100644
+--- a/src/analyze_rbs.c
++++ b/src/analyze_rbs.c
+@@ -394,9 +394,14 @@ void class_unpin_ivar(ClassInfo *ci, const char *name) {
+    takes the form its values give it, as it does with no seed. Where the
+    emitter would convert such a Hash into the seed's (a Symbol-keyed
+    parameter, a poly-valued return), the conversion is a copy, so a change
+-   through one name would not be seen through the other: those give way too. */
++   through one name would not be seen through the other: those give way too.
++   So does a `Hash[untyped, untyped]` seed (an sp_PolyPolyHash) reached by a
++   Hash inference keys by one class: widening it is the same copy, refused
++   for a Hash the program keeps filling (`@form = fields`, then
++   `fields[k] = v`), though any Hash is what the seed declares. */
+ static int seed_form_gives_way(TyKind seed, TyKind val) {
+-  return ty_is_hash(seed) && seed != TY_POLY_POLY_HASH && val == TY_POLY_POLY_HASH;
++  if (!ty_is_hash(seed) || !ty_is_hash(val) || seed == val) return 0;
++  return seed == TY_POLY_POLY_HASH || val == TY_POLY_POLY_HASH;
+ }
+ 
+ /* A box written into an ivar, or answered by a return, the seed gives a
+@@ -2744,6 +2749,10 @@ static int strict_rbs_slot_equiv(TyKind decl, TyKind settled) {
+       (ty_is_string(settled)))
+     return 1;
+   if (decl == TY_INT && settled == TY_BIGINT) return 1;
++  /* `Hash[untyped, untyped]` declares any Hash: its seed gives way to a Hash
++     of another form (seed_form_gives_way), and the slot settles on that form
++     or, where forms mix, on the box the declaration was read as before. */
++  if (decl == TY_POLY_POLY_HASH && (ty_is_hash(settled) || settled == TY_POLY)) return 1;
+   return 0;
+ }
+ 
+diff --git a/tools/rbs_untyped_hash_alias_test.sh b/tools/rbs_untyped_hash_alias_test.sh
+new file mode 100755
+index 0000000000000000000000000000000000000000..edfae1106245677461613e05b73fe532fd57531b
+--- /dev/null
++++ b/tools/rbs_untyped_hash_alias_test.sh
+@@ -0,0 +1,72 @@
++#!/bin/sh
++# --rbs reads `Hash[untyped, untyped]` as the boxed-key Hash. A String-keyed
++# Hash the program keeps filling after storing it (`@form = fields`, then
++# `fields[k] = v`), or one a method builds and returns, reached a slot so
++# declared: widening it is a copy, so the store was refused, and
++# --strict-rbs refused the seed that gave way, though the declaration allows
++# any Hash. Checks that it compiles under --strict-rbs and runs as Ruby
++# does. Run from the Spinel root.
++set -eu
++SPINEL=${SPINEL:-bin/spinel}
++mkdir -p build
++tmp=$(mktemp -d build/rbs-untyped-hash-alias.XXXXXX)
++trap 'rm -rf "$tmp"' EXIT HUP INT TERM
++mkdir -p "$tmp/sig"
++
++cat > "$tmp/main.rb" <<'RB'
++class Req
++  def initialize(raw) = @raw = raw
++
++  def form
++    fields = {}
++    @form = fields
++    @raw.split("&").each do |pair|
++      k, v = pair.split("=")
++      fields[k] = v
++    end
++    @form
++  end
++
++  def headers = @headers ||= parse(@raw)
++
++  private
++
++  def parse(raw)
++    h = {}
++    raw.split("&").each { |pair| h[pair.split("=")[0]] = "x" }
++    h
++  end
++end
++
++r = Req.new("a=1&b=2")
++p r.form
++p r.headers
++p r.headers.equal?(r.headers)
++RB
++cat > "$tmp/sig/main.rbs" <<'RBS'
++class Req
++  def initialize: (String raw) -> void
++  def form: () -> Hash[untyped, untyped]
++  def headers: () -> Hash[untyped, untyped]
++end
++RBS
++printf '%s\n' '{"a" => "1", "b" => "2"}' '{"a" => "x", "b" => "x"}' true > "$tmp/expected"
++if ! "$SPINEL" --rbs "$tmp/sig" --strict-rbs "$tmp/main.rb" -o "$tmp/main" > "$tmp/log" 2>&1; then
++  grep -v '^warning' "$tmp/log" | tail -n 5 >&2
++  echo "rbs-untyped-hash-alias-test: FAIL (a Hash[untyped, untyped] slot refused a String-keyed Hash)"
++  exit 1
++fi
++"$tmp/main" > "$tmp/out" 2>&1 && cmp -s "$tmp/out" "$tmp/expected" || {
++  echo "rbs-untyped-hash-alias-test: FAIL (output differs from Ruby's)"
++  exit 1
++}
++# An explicit non-Hash result must still contradict this signature.
++echo 'class Req; def form = 42; end; puts Req.new.form' > "$tmp/bad.rb"
++printf 'class Req\n  def form: () -> Hash[untyped, untyped]\nend\n' > "$tmp/sig/main.rbs"
++if "$SPINEL" --rbs "$tmp/sig" --strict-rbs "$tmp/bad.rb" -c -o "$tmp/bad.c" > "$tmp/log" 2>&1 ||
++   ! grep -q -- '--strict-rbs.*form' "$tmp/log"; then
++  cat "$tmp/log" >&2
++  echo "rbs-untyped-hash-alias-test: FAIL (expected a return type contradiction)"
++  exit 1
++fi
++echo "rbs-untyped-hash-alias-test: pass"

@@ -1,0 +1,92 @@
+name: Spinel upstream gates
+on:
+  push:
+    branches: [ci/upstream-gates]
+permissions:
+  contents: read
+env:
+  BASE: 076e0ed7ebe7b0fb76b0cdba6612e1f9ce5fc54e
+  CC: clang
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    name: gate / ${{ matrix.fix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - fix: hash-seed-alias
+            subject: 'fix: Preserve aliases when an untyped Hash seed changes representation'
+          - fix: dropped-ivar-write
+            subject: 'fix: Ignore instance_variable_set in dropped files during inference'
+          - fix: class-name-bytes
+            subject: 'fix: Use the emitted class name representation in interpolation'
+          - fix: speculative-new
+            subject: 'fix: Keep speculative new calls from contradicting unrelated initializer seeds'
+          - fix: ffi-dead-arm
+            subject: 'fix: Emit well-typed C for incompatible FFI arguments in dead branches'
+    env:
+      FIX: ${{ matrix.fix }}
+      SUBJECT: ${{ matrix.subject }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: matz/spinel
+          ref: ${{ env.BASE }}
+          path: spinel
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - name: Check the isolated patch
+        working-directory: spinel
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index "../patches/$FIX.patch"
+          git diff --cached --check
+          git diff --cached --stat
+          git write-tree > ../expected-tree
+          ruby tools/gate.rb check
+      - name: Install dependencies
+        working-directory: spinel
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq lld
+          make deps
+      - name: Run the full gate
+        working-directory: spinel
+        shell: bash
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" gate 2>&1 | tee ../gate.log
+          grep -Fx 'gate: ALL GREEN' ../gate.log
+      - name: Summarize results
+        if: always()
+        run: |
+          if test -f gate.log; then
+            grep -E 'Tests:|Benchmarks:|rubyspec-gate\[|gate:|FAIL|Error [1-9]' gate.log > summary.txt || true
+            cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Package only the verified changes
+        working-directory: spinel
+        run: |
+          test "$(git write-tree)" = "$(cat ../expected-tree)"
+          git diff --exit-code
+          git config user.name Ihor
+          git config user.email 95250967+shogi-dojo@users.noreply.github.com
+          git commit -m "$SUBJECT"
+          git bundle create "../$FIX.bundle" HEAD "^$BASE"
+          git rev-parse HEAD HEAD^ 'HEAD^{tree}'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gate-${{ matrix.fix }}-${{ github.run_attempt }}
+          path: |
+            *.bundle
+            summary.txt
+            gate.log
+          retention-days: 14
