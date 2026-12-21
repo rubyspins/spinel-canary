@@ -139,3 +139,25 @@ class ReportTest < Minitest::Test
     assert_equal "closed", calls.last.last
   end
 end
+
+require_relative "promote"
+class PromotionTest < Minitest::Test
+  def test_guardrails
+    s = {"fork"=>"a","upstream"=>"b"}
+    t = 200_000
+    state = {"successful"=>["a","b"],"validated"=>true,"started"=>0}
+    %w[baseline candidate].each do |l|
+      state[l] = {"complete"=>true,"green"=>true,"key"=>Canary.key(s,l),"sha"=>l=="baseline" ? "a" : "c"}
+    end
+    assert_empty Canary.proposals(state,s,100)
+    assert_empty Canary.proposals(state.merge("successful"=>["a","a"]),s,t)
+    assert_empty Canary.proposals(state.merge("validated"=>false),s,t)
+    assert_empty Canary.proposals(state,s.merge("fork"=>"new"),t)
+    assert_equal 12, Canary.proposals(state,s,t).size
+    state["repinned"] = t
+    assert_equal ["spinel"], Canary.proposals(state,s,t)
+    state["candidate"]["green"] = false
+    assert_empty Canary.proposals(state,s,t)
+    assert_equal 11, Canary.proposals(state,s,t,force:true).size
+  end
+end
