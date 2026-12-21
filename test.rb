@@ -247,3 +247,24 @@ class PinFixtureTest < Minitest::Test
     end
   end
 end
+
+class CrubyFailureTest < Minitest::Test
+  def test_campfire_timing_failure
+    lines = ["spec/a_spec.rb: 23 examples, 0 failures\n"] * 12
+    lines += ["== spec/unfurl_spec.rb\n", "Failures:\n", "  1) Link previews\n", "expected 7.12 to be < 7\n"]
+    message = Canary.diagnostic(lines)
+    assert_includes message, "spec/unfurl_spec.rb"
+    assert_includes message, "expected 7.12"
+    refute_includes message, "0 failures"
+    snapshot = {"fork"=>"a"*40, "upstream"=>"b"*40, "gems"=>{"spin-campfire"=>"c"*40}}
+    state = {}
+    rows = Canary::OS.to_h { |os| [[os,"spinel","build"], ["pass",nil,snapshot["fork"]]] }
+    key = [Canary::OS.first, "spin-campfire", "bin/test cruby"]
+    rows[key] = ["pass",nil,snapshot["fork"]]
+    Canary.reduce(state,snapshot,"baseline",rows)
+    rows[key] = ["failure",message,"d"*40]
+    result = Canary.reduce(state,snapshot,"candidate",rows)
+    refute result["green"]
+    assert_equal "Downstream failure", result["failures"].fetch(key.join("|"))["kind"]
+  end
+end

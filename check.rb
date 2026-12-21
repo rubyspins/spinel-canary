@@ -19,6 +19,11 @@ module Canary
   end
 
   def self.diagnostic(lines)
+    if (index = lines.index { |line| line.strip == "Failures:" })
+      spec = lines.take(index).reverse.find { |line| line.start_with?("== spec/") }
+      return ([spec] + lines[index, 8]).compact.join[0,1600]
+    end
+    lines = lines.reject { |line| line.match?(/\b0 failures?\b/i) }
     errors = lines.grep(/error:|--strict-rbs:|NoMethodError|no conversion|nothing written|refused/i)
     errors = lines.grep(/fail|widened/i) if errors.empty?
     (errors.empty? ? lines.last(8) : errors.first(8)).join[0,1600]

@@ -75,7 +75,9 @@ module Canary
              when "build" then "Compiler build failure"
              else
                baseline = state.dig("baseline","passing",id)
-               lane == "candidate" && baseline == snapshot["fork"] ? "Compiler regression" : "Downstream failure"
+               native = cmd != "bin/test cruby"
+               passed = baseline == snapshot["fork"] && !state.dig("baseline","failures",id)
+               native && lane == "candidate" && passed ? "Compiler regression" : "Downstream failure"
              end
       message = clean(error.to_s.empty? ? "Missing result or interrupted job. See Actions log." : error)
       key = signature(repo,cmd,message)
