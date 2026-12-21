@@ -87,3 +87,13 @@ class CheckTest < Minitest::Test
     assert_raises(RuntimeError) { Canary.checkout("spin-road","HEAD") }
   end
 end
+
+require_relative "jobs"
+class JobsTest < Minitest::Test
+  def test_combinations
+    builds, checks = Canary.jobs({"gems"=>Canary::GEMS}, %w[baseline candidate])
+    assert_equal 4, builds.uniq.size
+    assert_equal 60, checks.uniq.size
+    assert_equal ["3.4"], checks.select { |c| c["project"] == "spin-memo" }.map { |c| c["ruby"] }.uniq
+  end
+end

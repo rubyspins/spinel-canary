@@ -1,0 +1,85 @@
+name: Test downstream
+on:
+  workflow_call:
+    inputs:
+      snapshot: {type: string, required: true}
+      builds: {type: string, required: true}
+      checks: {type: string, required: true}
+      prefix: {type: string, default: live}
+permissions:
+  contents: read
+env:
+  SNAPSHOT: ${{ inputs.snapshot }}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.builds) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - run: ruby build.rb 2>&1 | tee compiler.log
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ${{ inputs.prefix }}-build-${{ matrix.lane }}-${{ matrix.os }}
+          path: |
+            build.json
+            compiler.log
+          retention-days: 7
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.prefix }}-compiler-${{ matrix.lane }}-${{ matrix.os }}
+          path: compiler.tgz
+          compression-level: 0
+          retention-days: 1
+  check:
+    needs: build
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.checks) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      PROJECT: ${{ matrix.project }}
+      SPINOFF_PG_URL: postgres://spinoff:spinoff@127.0.0.1:5432/spinoff_test
+      LANG: C.UTF-8
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.prefix }}-build-${{ matrix.lane }}-${{ matrix.os }}
+      - id: ready
+        run: echo "status=$(jq -r .status build.json)" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v8
+        if: steps.ready.outputs.status == 'pass'
+        with:
+          name: ${{ inputs.prefix }}-compiler-${{ matrix.lane }}-${{ matrix.os }}
+      - uses: ruby/setup-ruby@v1
+        if: steps.ready.outputs.status == 'pass'
+        with:
+          ruby-version: ${{ matrix.ruby }}
+      - if: steps.ready.outputs.status == 'pass'
+        run: |
+          tar xzf compiler.tgz
+          bash setup.sh
+          ruby check.rb
+      - uses: actions/upload-artifact@v7
+        if: always() && steps.ready.outputs.status == 'pass'
+        with:
+          name: ${{ inputs.prefix }}-check-${{ matrix.lane }}-${{ matrix.os }}-${{ matrix.project }}
+          path: |
+            checks.json
+            checks.log
+          retention-days: 7
