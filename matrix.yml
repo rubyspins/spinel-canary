@@ -20,7 +20,7 @@ spin-storage:
   pin: ci
   dependencies: [spinoff, spin-road]
   setup: [gem install --no-document sqlite3 aws-eventstream aws-sigv4 rbs]
-  checks: [bin/verify, bin/s3-check, S3_TLS=1 bin/s3-check]
+  checks: [bin/verify, bin/s3-check, S3_TLS=1 bin/s3-check, S3_SERVER=garage bin/s3-check]
 spin-memo: &index
   pin: ci
   ruby: "3.4"
@@ -53,5 +53,6 @@ spin-solid: &frontend
   checks: [bin/check]
 spin-react: *frontend
 spin-campfire:
+  setup: [bundle install]
   pin: env
   checks: [bin/test cruby, bin/build, bin/test native]

@@ -75,3 +75,15 @@ class BuildTest < Minitest::Test
     assert_raises(RuntimeError) { Canary.verify(".", "0"*40) }
   end
 end
+
+require_relative "check"
+class CheckTest < Minitest::Test
+  def test_dependencies
+    jobs = Canary::GEMS.fetch("spin-jobs")
+    assert_equal({"spinoff"=>"v0.9.0","spin-road"=>"v0.7.0"},
+      Canary.dependencies(jobs,"  SPINOFF_REF: v0.9.0\n  ROAD_REF: v0.7.0"))
+    assert_raises(RuntimeError) { Canary.dependencies(jobs, "") }
+    assert_includes Canary::GEMS["spinoff"]["checks"], "bundle exec bin/probe --postgres"
+    assert_raises(RuntimeError) { Canary.checkout("spin-road","HEAD") }
+  end
+end
