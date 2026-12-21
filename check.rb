@@ -18,6 +18,12 @@ module Canary
     end
   end
 
+  def self.diagnostic(lines)
+    errors = lines.grep(/error:|--strict-rbs:|NoMethodError|no conversion|nothing written|refused/i)
+    errors = lines.grep(/fail|widened/i) if errors.empty?
+    (errors.empty? ? lines.last(8) : errors.first(8)).join[0,1600]
+  end
+
   def self.exercise(repo, snapshot, sha)
     row = GEMS.fetch(repo)
     results = []
@@ -46,8 +52,7 @@ module Canary
             excerpt = ""
             unless ok
               lines = File.read(log, nil, offset).scrub.lines
-              first = lines.index { |l| l.match?(/error:|FAIL|refus|widened|NoMethodError|no conversion/i) }
-              excerpt = (first ? lines[first,8] : lines.last(8)).join[0,1600]
+              excerpt = diagnostic(lines)
               warn excerpt
             end
             results << {"status"=>status,"command"=>cmd,"error"=>excerpt}

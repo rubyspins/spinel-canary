@@ -7,7 +7,7 @@ module Canary
   OS = %w[ubuntu-24.04 ubuntu-24.04-arm]
   HISTORY = {
     "spinoff"=>"38e8d6783ab37c544b110a388ae5197410fbb639",
-    "spin-jobs"=>"d9958683494ed935953b0976177b74f791e14fac",
+    "spin-jobs"=>"aedfd466d10bdb5f5e9a7ea5cd46268f53e6f5ae",
     "spin-road"=>"53d603ce451c664ccfcb0a541dbc1ff4f6f33de5"
   }
   def self.capture(*cmd)

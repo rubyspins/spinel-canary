@@ -21,7 +21,7 @@ module Canary
     case prefix
     when "855c5f0196"
       if repo == "spin-jobs"
-        failures.any? { |r| r["error"].match?(/strict-rbs|widened/) }
+        failures.any? { |r| r["error"].match?(/(?:Job|ManualClock|Backoff)#initialize.*widened/) }
       else
         failures.any? { |r| r["error"].match?(/sp_String|incompatible pointer/) } &&
           failures.any? { |r| r["command"].end_with?("--rbs") && r["error"].match?(/strict-rbs|widened/) }

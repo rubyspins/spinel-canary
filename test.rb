@@ -172,3 +172,13 @@ class WorkflowTest < Minitest::Test
     refute_includes File.read(".github/workflows/test.yml"), "contents: write"
   end
 end
+
+class DiagnosticTest < Minitest::Test
+  def test_reports_the_actual_contradiction
+    lines = ["build failed\n"] + ["warning\n"]*20 + ["--strict-rbs: parameter id of Job#initialize widened to untyped\n"]
+    result = {"status"=>"failure","command"=>"bin/verify","error"=>Canary.diagnostic(lines)}
+    assert Canary.expected?("855c5f0196","spin-jobs",[result])
+    result["error"] = "--strict-rbs: parameter attempt of delay_ms"
+    refute Canary.expected?("855c5f0196","spin-jobs",[result])
+  end
+end
