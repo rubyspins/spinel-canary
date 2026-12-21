@@ -97,3 +97,14 @@ class JobsTest < Minitest::Test
     assert_equal ["3.4"], checks.select { |c| c["project"] == "spin-memo" }.map { |c| c["ruby"] }.uniq
   end
 end
+
+require_relative "replay"
+class ReplayTest < Minitest::Test
+  def test_replay
+    assert_equal 7, Canary.replays.sum { |r| r["checks"].size }
+    refute Canary.expected?("73b9ab8a38","spinoff",[])
+    failure = {"command"=>"bundle exec bin/probe --postgres","status"=>"failure","error"=>"NoMethodError"}
+    assert Canary.expected?("a7142888b3", "spinoff", [failure])
+    refute Canary.expected?("73b9ab8a38", "spinoff", [failure])
+  end
+end
