@@ -3,3 +3,6 @@
 !matrix.yml
 !setup.sh
 !Containerfile
+!.github
+!.github/workflows
+!.github/workflows/*.yml

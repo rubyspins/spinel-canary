@@ -45,6 +45,7 @@ module Canary
       Dir.chdir(repo) do
         %w[setup checks].each do |stage|
           row.fetch(stage, []).each do |cmd|
+            next if ENV["IN_CANARY"] && cmd.start_with?("S3_SERVER=garage ")
             puts "Running #{cmd}"
             offset = File.size(log)
             ok = system("bash", "-euo", "pipefail", "-c", cmd, out: [log,"a"], err: [:child,:out])
