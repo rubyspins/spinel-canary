@@ -1,0 +1,58 @@
+spin-road:
+  pin: road
+  setup: [bundle install, mkdir -p build/rbs]
+  checks: [bin/probe, bin/probe --rbs]
+spinoff:
+  pin: ci
+  setup: [bundle install]
+  checks: [bundle exec bin/probe, bundle exec bin/probe --rbs, bundle exec bin/probe --bundled-sqlite, bundle exec bin/probe --postgres]
+spin-cache:
+  pin: ci
+  dependencies: [spinoff]
+  setup: [gem install --no-document sqlite3]
+  checks: [bin/verify]
+spin-jobs:
+  pin: ci
+  dependencies: [spinoff, spin-road]
+  setup: [gem install --no-document sqlite3 rbs]
+  checks: [bin/verify]
+spin-storage:
+  pin: ci
+  dependencies: [spinoff, spin-road]
+  setup: [gem install --no-document sqlite3 aws-eventstream aws-sigv4 rbs]
+  checks: [bin/verify, bin/s3-check, S3_TLS=1 bin/s3-check, S3_SERVER=garage bin/s3-check]
+spin-memo: &index
+  pin: ci
+  ruby: "3.4"
+  setup: [gem install --no-document rbs]
+  checks: [bin/verify --index]
+spin-unfurl:
+  <<: *index
+  setup: [gem install --no-document rbs nokogiri]
+spin-webpush: *index
+spin-spec:
+  pin: ci
+  setup: [gem install --no-document rbs]
+  checks: [bin/verify, bin/spec]
+spin-profiler:
+  pin: ci
+  setup: [mkdir -p build]
+  checks:
+    - spin test
+    - ruby bin/verify-index
+    - spinel --strict-require examples/observer.rb -o build/observer && build/observer
+    - spinel --strict-require -I lib examples/report_native.rb -o build/report_native && build/report_native
+    - spinel --strict-require -I lib examples/diagnostics_native.rb -o build/diagnostics_native && build/diagnostics_native
+    - spinel --strict-require -I lib examples/fork_native.rb -o build/fork_native && build/fork_native
+    - bin/check-rbs
+spin-bridge: &simple
+  checks: [bin/check]
+spin-frontend: *simple
+spin-solid: &frontend
+  setup: [bin/install-shared]
+  checks: [bin/check]
+spin-react: *frontend
+spin-campfire:
+  setup: [bundle install]
+  pin: env
+  checks: [bin/test cruby, bin/build, bin/test native]
