@@ -15,12 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: constructor-splat
-            base: 64857428190c14249244896be464ca7f24fb3447
-            subject: 'Check literal array splats at direct constructor calls under strict RBS'
-          - fix: mixed-probe
-            base: 570c6fdea873861b3c4ba822364a3f6baafb2297
-            subject: Probe
+          - fix: class-shadow
+            base: a2b0816bfe87253f7cf49be1f799589e30399d4b
+            subject: 'Prefer the class name over a top-level name method'
     env:
       BASE: ${{ matrix.base }}
       FIX: ${{ matrix.fix }}
@@ -42,7 +39,7 @@ jobs:
         working-directory: spinel
         run: |
           test "$(git rev-parse HEAD)" = "$BASE"
-          if [ "$FIX" = mixed-probe ]; then exit 0; fi
+          if [ "$FIX" = splat-probe ]; then exit 0; fi
           git apply --index "../patches/$FIX.patch"
           git diff --cached --check
           git diff --cached --stat
@@ -53,32 +50,26 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
+          if [ "$FIX" = hash-extractor ]; then
+            make rbs-untyped-hash-alias-test | grep 'skipped'
+          fi
           make deps
       - name: Check review examples
         working-directory: spinel
         run: |
           case "$FIX" in
-            constructor-splat)
-              make -j4 build/rbs-seed-results/strict_rbs_dynamic_new.res
-              cat build/rbs-seed-results/strict_rbs_dynamic_new.res
-              grep -qx 1 build/rbs-seed-results/strict_rbs_dynamic_new.res ;;
-            mixed-probe)
-              make -j4 rbs-seed-extractor lib/libspinel_rt.a
-              mkdir -p build/sig
-              printf '%s\n' 'class Example' '  @data: Hash[untyped, untyped]' 'end' > build/sig/example.rbs
-              printf '%s\n' 'class Example' '  attr_reader :data' '  def initialize(k)' '    @data = {"x" => 1}' '    pool = {"a" => @data, "b" => 42}' '    @data = pool[k]' '  end' 'end' 'p Example.new("b").data' > build/example.rb
-              for version in original narrowed; do
-                if [ "$version" = narrowed ]; then
-                  sed -i 's/(ty_is_hash(settled) || settled == TY_POLY)/ty_is_hash(settled)/' src/analyze_rbs.c
-                  make -j4 bin/spinel
-                fi
-                echo "Testing $version"
-                bin/spinel --strict-rbs --rbs build/sig build/example.rb -o build/example && build/example || echo 'Mixed lookup rejected'
-                sh tools/rbs_untyped_hash_alias_test.sh || echo 'Alias regression'
+            class-shadow)
+              make -j4 bin/spinel lib/libspinel_rt.a
+              for n in cmethod_name_before_toplevel cmethod_bare_name_in_interpolation; do
+                ruby --enable-frozen-string-literal test/$n.rb | diff -u test/$n.rb.expected -
+                bin/spinel test/$n.rb -c -o build/example.c
+                grep -E 'sp_Label_s_label|sp_str_frozen_name.*name' build/example.c | cut -c1-800 || true
+                bin/spinel test/$n.rb -o build/example
+                build/example | diff -u test/$n.rb.expected -
               done ;;
           esac
       - name: Run the full gate
-        if: matrix.fix != 'mixed-probe'
+        if: matrix.fix != 'splat-probe'
         working-directory: spinel
         shell: bash
         run: |
@@ -93,7 +84,7 @@ jobs:
             cat summary.txt >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Package only the verified changes
-        if: matrix.fix != 'mixed-probe'
+        if: matrix.fix != 'splat-probe'
         working-directory: spinel
         run: |
           test "$(git write-tree)" = "$(cat ../expected-tree)"

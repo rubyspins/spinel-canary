@@ -1,3 +1,16 @@
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index c648fd2c3bc568e105f1aed9ed234ce7c0f171b0..c46424c679c7ee3fc18dfb63f9769e8f0432176d 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -30995,6 +30995,8 @@ static void emit_call_body_ordinary(Compiler *c, int id, Buf *b) {
+          self's class below, the def its default (cplan_self_root_override) */
+       if (!shad0 && g_cg.self.ie_class_id < 0 && (g_cg.self.emitting_class_id < 0 || g_cg.self.emitting_class_id == ecls0) &&
+           cplan_root_switch(c, id, ecls0)) shad0 = 1;
++      /* Module#name on a class precedes a top-level def on Object. */
++      if (!shad0 && g_cg.self.ie_class_id < 0 && is_class_name_name(bn0) && call_is_cmethod_class_name(c, id)) shad0 = 1;
+       if (!shad0) {
+         if (emit_or_take_back(c, id, b, emit_operands_in_order)) return;
+         /* (a private top-level def the run may not have made yet, called where self is no main: the def's entry
 diff --git a/src/codegen_call_class.c b/src/codegen_call_class.c
 index c3d40e5a6d710d2432401cf250a41164bbe967f5..bbe87e84bddbb8154b62a3d82030293669bd08de 100644
 --- a/src/codegen_call_class.c
