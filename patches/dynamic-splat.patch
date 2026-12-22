@@ -1,0 +1,91 @@
+diff --git a/mk/test.mk b/mk/test.mk
+index 5dad93f17ce05c41068088b5c2e7bd5b35d075c8..4a9ca0bac9f894b241f988dfb64baffead1c16b2 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -3144,6 +3144,18 @@ build/rbs-seed-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_T
+ 	     ! grep -q 'parameter id of initialize is declared Integer but this call passes String' "$$tmp/direct.err"; then \
+ 	    echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: $$arg went undiagnosed)"; ok=0; fi; \
+ 	done; \
++	sed 's/puts StrictDynNewJob.new(7)/args = [7]; puts StrictDynNewJob.new(*args)/' test/rbs-seed/strict_rbs_dynamic_new.rb > "$$tmp/int.rb"; \
++	if ! $(SPINEL) "$$tmp/int.rb" --rbs test/rbs-seed/sig --strict-rbs -c -o "$$tmp/int.c" > "$$tmp/int.err" 2>&1; then \
++	  echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: Integer array rejected)"; cat "$$tmp/int.err"; ok=0; fi; \
++	sed 's/puts StrictDynNewJob.new(7)/args = ["bad"]; puts StrictDynNewJob.new(*args)/' test/rbs-seed/strict_rbs_dynamic_new.rb > "$$tmp/var.rb"; \
++	if $(SPINEL) "$$tmp/var.rb" --rbs test/rbs-seed/sig --strict-rbs -c -o "$$tmp/var.c" > "$$tmp/var.err" 2>&1 || \
++	   ! grep -q -- '--strict-rbs:.*parameter id' "$$tmp/var.err"; then \
++	  echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: variable splat went undiagnosed)"; cat "$$tmp/var.err"; ok=0; fi; \
++	mkdir -p "$$tmp/sig"; \
++	printf '%s\n' 'class OptJob' '  def initialize: (Integer, untyped, ?up: Integer) -> void' 'end' > "$$tmp/sig/opt.rbs"; \
++	printf '%s\n' 'class OptJob' '  def initialize(id, opts, up: 7) = @up = up' 'end' 'OptJob.new(7, *[up: "ok"])' > "$$tmp/opt.rb"; \
++	if ! $(SPINEL) "$$tmp/opt.rb" --rbs "$$tmp/sig" --strict-rbs -c -o "$$tmp/opt.c" > "$$tmp/opt.err" 2>&1; then \
++	  echo "rbs-seed-test: FAIL (strict_rbs_dynamic_new: positional Hash became keywords)"; cat "$$tmp/opt.err"; ok=0; fi; \
+ 	;; \
+ 	strict_rbs_contradictions) \
+ 	if $(SPINEL) test/rbs-seed/strict_rbs_contradictions.rb --rbs test/rbs-seed/sig --strict-rbs \
+diff --git a/src/analyze_rbs.c b/src/analyze_rbs.c
+index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67c554c7c6 100644
+--- a/src/analyze_rbs.c
++++ b/src/analyze_rbs.c
+@@ -3238,6 +3238,8 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
+       int ary = nt_paren_single(nt, nt_ref(nt, argv[i], "expression"));
+       if (ary < 0 || nt_kind(nt, ary) != NK_ArrayNode || nt_array_has_splat(nt, ary)) return argv;
+       items = nt_arr(nt, ary, "elements", &count);
++      /* A keyword hash inside an array is positional even at the end. */
++      if (nt_argv_has(nt, items, count, NT_ARG_KEYWORDS)) return argv;
+     }
+     if (!count) continue;
+     if ((size_t)n + count > cap) {
+@@ -3253,6 +3255,7 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
+ 
+ static void strict_rbs_check_calls(Compiler *c) {
+   int *expanded = NULL;
++  unsigned char *unchecked = sp_xcalloc((size_t)(c->nscopes > 0 ? c->nscopes : 1) * 64, 1);
+   const NodeTable *nt = c->nt;
+   char _sn1[192], _sn2[192];
+   unsigned char *param_reported = sp_xcalloc((size_t)(c->nscopes > 0 ? c->nscopes : 1) * 64, 1);
+@@ -3270,8 +3273,27 @@ static void strict_rbs_check_calls(Compiler *c) {
+     if (mi < 0 || mi >= c->nscopes) continue;
+     Scope *m = &c->scopes[mi];
+     int argc; const int *argv = nt_call_args(nt, id, &argc);
+-    if (argv && sp_streq(name, "new") && nt_argv_has_splat(nt, argv, argc))
++    if (argv && sp_streq(name, "new") && nt_argv_has_splat(nt, argv, argc)) {
+       argv = strict_new_args(nt, argv, &argc, &expanded);
++      if (argv && nt_argv_has_splat(nt, argv, argc)) {
++        /* Only waive a speculative widening if a direct splat that can
++           reach this parameter is known to supply its declared type. */
++        ArgLayout layout;
++        call_layout(c, m, argv, argc, &layout);
++        for (int j = 0; j < layout.pos_argc; j++) {
++          if (nt_kind(nt, argv[j]) != NK_SplatNode) continue;
++          int expr = nt_ref(nt, argv[j], "expression");
++          TyKind elem = expr < 0 ? TY_POLY : ty_array_elem(infer_type(c, expr));
++          for (int i = 0; i < layout.n && i < 64; i++) {
++            if (layout.from[i] != ARG_ELEM && layout.from[i] != ARG_GATHERED) continue;
++            if (layout.gather && !gather_reaches(c, m, argv, layout.pos_argc, layout.gather_kwh, j, i)) continue;
++            LocalVar *lv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
++            if (lv && !strict_rbs_slot_equiv(lv->rbs_decl_type, elem)) unchecked[mi * 64 + i] = 1;
++          }
++        }
++        arg_layout_free(&layout);
++      }
++    }
+     if (!argv || (argc > m->nparams && m->rest_idx < 0 && m->kwrest_idx < 0)) continue;
+     ArgLayout L;
+     call_layout(c, m, argv, argc, &L);
+@@ -3368,7 +3390,8 @@ static void strict_rbs_check_calls(Compiler *c) {
+         }
+       }
+       if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i]) &&
+-          !(m->name && sp_streq(m->name, "initialize") && !m->is_cmethod && speculative_new_widening(c, lv))) {
++          !(m->name && sp_streq(m->name, "initialize") && !m->is_cmethod && i < 64 && !unchecked[mi * 64 + i] &&
++            speculative_new_widening(c, lv))) {
+         const char *file = NULL; int ln = 0;
+         seed_node_loc(nt, m->def_node, &file, &ln);
+         fprintf(stderr,
+@@ -3381,6 +3404,7 @@ static void strict_rbs_check_calls(Compiler *c) {
+       }
+     }
+   }
++  free(unchecked);
+   free(expanded);
+   free(param_reported);
+ }
