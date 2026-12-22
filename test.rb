@@ -268,3 +268,18 @@ class CrubyFailureTest < Minitest::Test
     assert_equal "Downstream failure", result["failures"].fetch(key.join("|"))["kind"]
   end
 end
+
+require_relative "schedule"
+class ScheduleTest < Minitest::Test
+  def test_fallback_checks_completed_schedules_only
+    now = Time.utc(2026, 12, 22, 3, 47)
+    run = {"event"=>"schedule", "status"=>"completed", "conclusion"=>"success",
+           "updated_at"=>(now - 1800).iso8601}
+    assert Canary.recent_schedule?([run], now)
+    assert Canary.recent_schedule?([run.merge("conclusion"=>"failure")], now)
+    refute Canary.recent_schedule?([run.merge("conclusion"=>"cancelled")], now)
+    refute Canary.recent_schedule?([run.merge("event"=>"workflow_dispatch")], now)
+    refute Canary.recent_schedule?([run.merge("updated_at"=>(now - 2700).iso8601)], now)
+    refute Canary.recent_schedule?([], now)
+  end
+end

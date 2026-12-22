@@ -3,9 +3,17 @@ on:
   schedule:
     - cron: '47 * * * *'
   workflow_dispatch:
+  workflow_run:
+    workflows: [Hourly compatibility]
+    types: [completed]
+    branches: [main]
+concurrency:
+  group: canary-schedule-health
+  cancel-in-progress: false
 permissions: {actions: read, issues: write}
 jobs:
   check:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - name: Check for a recent hourly run
@@ -14,7 +22,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           title="Hourly compatibility has not completed in three hours"
-          previous=$(gh issue list --state open --search "in:title $title" --json title,number,author --jq ".[] | select(.title==\"$title\" and .author.login==\"app/github-actions\") | .number")
+          previous=$(gh issue list --state open --limit 100 --json title,number,author --jq ".[] | select(.title==\"$title\" and .author.login==\"app/github-actions\") | .number")
           latest=$(gh api "repos/$GH_REPO/actions/workflows/hourly.yml/runs?event=schedule&status=completed&per_page=20" --jq '[.workflow_runs[] | select(.conclusion=="success" or .conclusion=="failure")][0].updated_at // empty')
           if [[ -z "$latest" || $(( $(date +%s) - $(date -d "$latest" +%s) )) -gt 10800 ]]; then
             if [[ -z "$previous" ]]; then
@@ -22,5 +30,5 @@ jobs:
             fi
             exit 1
           elif [[ -n "$previous" ]]; then
-            gh issue close "$previous" --comment "Hourly runs resumed at $latest."
+            gh issue close "$previous" --comment "Scheduled compatibility completed at $latest. [Run history](https://github.com/$GH_REPO/actions/workflows/hourly.yml?query=event%3Aschedule)"
           fi
