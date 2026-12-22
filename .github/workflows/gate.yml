@@ -2,52 +2,91 @@ name: Spinel review checks
 on:
   push:
     branches: [ci/upstream-gates]
-permissions: {contents: read, actions: read}
+permissions:
+  contents: read
+env:
+  CC: clang
 jobs:
-  backoff:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    name: gate / ${{ matrix.fix }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
-    runs-on: ${{ matrix.os }}
+        include:
+          - fix: hash-combined
+            base: b1bd5211f33a27ee9a125f578fcbddaf5f47e55f
+            subject: 'Recheck the Hash test prerequisites when deps runs in the same invocation'
+    env:
+      BASE: ${{ matrix.base }}
+      FIX: ${{ matrix.fix }}
+      SUBJECT: ${{ matrix.subject }}
     steps:
       - uses: actions/checkout@v6
         with:
-          repository: rubyspins/spin-jobs
-          ref: 94e8c89c042e89c8f228ecb77b0d691e46ef86ec
-          path: spin-jobs
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@v6
         with:
-          run-id: 50945486357
-          github-token: ${{ github.token }}
-          name: live-compiler-candidate-${{ matrix.os }}
+          repository: matz/spinel
+          ref: ${{ env.BASE }}
+          path: spinel
+          fetch-depth: 2
+          persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
-      - name: Check the failing compiler
+      - name: Check the isolated patch
+        working-directory: spinel
         run: |
-          tar xzf compiler.tgz
-          test "$(git -C spinel rev-parse HEAD)" = 35ce850740352cbc8c6007718f84e75c37242916
-          spinel/bin/spinel --version | grep 35ce8507
-          sudo ln -sf "$(command -v clang)" /usr/local/bin/cc
-          git clone -q --depth=1 --branch v0.9.0 https://github.com/rubyspins/spinoff.git
-          git clone -q --depth=1 --branch v0.7.0 https://github.com/rubyspins/spin-road.git
-          gem install --no-document sqlite3 rbs
-      - name: Compare signatures and run release checks
-        working-directory: spin-jobs
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index "../patches/$FIX.patch"
+          git diff --cached --check
+          git diff --cached --stat
+          git write-tree > ../expected-tree
+          ruby tools/gate.rb check
+      - name: Install dependencies
+        working-directory: spinel
         run: |
-          export SPINEL_ROOT="$GITHUB_WORKSPACE/spinel" SPINOFF_SRC="$GITHUB_WORKSPACE/spinoff" ROAD_SRC="$GITHUB_WORKSPACE/spin-road"
-          mkdir -p build
-          probe() {
-            "$SPINEL_ROOT/bin/spinel" --strict-require --rbs sig --strict-rbs -I lib -I "$SPINOFF_SRC/lib" -I "$ROAD_SRC/lib" examples/shop.rb -c -o build/shop.c
-          }
-          if probe >build/original.log 2>&1; then echo 'Did not reproduce'; exit 1; fi
-          grep 'Backoff#delay_ms' build/original.log
-          sed -i '/^  class Backoff$/a\    @base: Integer\n    @cap: Integer' sig/spin_jobs.rbs
-          if ! probe; then
-            git restore sig/spin_jobs.rbs
-            sed -i 's/delay < @cap ? delay : @cap/return @cap if delay >= @cap\n      delay/' lib/spin_jobs.rb
-            probe
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq lld
+          make rbs-untyped-hash-alias-test | grep skipped
+      - name: Check review examples
+        working-directory: spinel
+        run: |
+          set -o pipefail
+          make -j4 deps rbs-untyped-hash-alias-test | tee ../combined.log
+          grep -Fx 'rbs-untyped-hash-alias-test: pass' ../combined.log
+          make rbs-untyped-hash-alias-test
+      - name: Run the full gate
+        working-directory: spinel
+        shell: bash
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" gate 2>&1 | tee ../gate.log
+          grep -Fx 'gate: ALL GREEN' ../gate.log
+      - name: Summarize results
+        if: always()
+        run: |
+          if test -f gate.log; then
+            grep -E 'Tests:|Benchmarks:|rubyspec-gate\[|gate:|FAIL|Error [1-9]' gate.log > summary.txt || true
+            cat summary.txt >> "$GITHUB_STEP_SUMMARY"
           fi
-          git diff
-          bin/verify
+      - name: Package only the verified changes
+        working-directory: spinel
+        run: |
+          test "$(git write-tree)" = "$(cat ../expected-tree)"
+          git diff --exit-code
+          git config user.name Ihor
+          git config user.email 95250967+shogi-dojo@users.noreply.github.com
+          git commit -m "$SUBJECT"
+          git bundle create "../$FIX.bundle" HEAD "^$BASE"
+          git rev-parse HEAD HEAD^ 'HEAD^{tree}'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gate-${{ matrix.fix }}-${{ github.run_attempt }}
+          path: |
+            *.bundle
+            summary.txt
+            gate.log
+          retention-days: 14
