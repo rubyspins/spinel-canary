@@ -22,11 +22,42 @@ index 5dad93f17ce05c41068088b5c2e7bd5b35d075c8..4a9ca0bac9f894b241f988dfb64baffe
  	strict_rbs_contradictions) \
  	if $(SPINEL) test/rbs-seed/strict_rbs_contradictions.rb --rbs test/rbs-seed/sig --strict-rbs \
 diff --git a/src/analyze_rbs.c b/src/analyze_rbs.c
-index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67c554c7c6 100644
+index fd5103442b4d1eb4fb79a447b893a3501fe733b2..6e47f986efe80e423ae7ff0ca1738293f763d328 100644
 --- a/src/analyze_rbs.c
 +++ b/src/analyze_rbs.c
-@@ -3238,6 +3238,8 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
+@@ -3228,7 +3228,8 @@ static void strict_rbs_check_returns(Compiler *c) {
+ /* Check new(*[a, b], k: v) just as new(a, b, k: v), even if another,
+    speculative new widened the initializer. Keep the call's other arguments
+    in place and leave a splat of unknown length to the ordinary layout. */
+-static const int *strict_new_args(const NodeTable *nt, const int *argv, int *argc, int **scratch) {
++static const int *strict_new_args(Compiler *c, const int *argv, int *argc, int **scratch) {
++  const NodeTable *nt = c->nt;
+   int n = 0;
+   size_t cap = 0;
+   for (int i = 0; i < *argc; i++) {
+@@ -3236,8 +3237,29 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
+     const int *items = argv + i;
+     if (nt_kind(nt, argv[i]) == NK_SplatNode) {
        int ary = nt_paren_single(nt, nt_ref(nt, argv[i], "expression"));
++      if (ary >= 0 && nt_kind(nt, ary) == NK_LocalVariableReadNode) {
++        int lit = splat_local_sure_lit(c, ary);
++        /* At top level, accept only a standalone assignment whose array
++           this splat alone reads. A chained write could leave an alias. */
++        if (lit < 0) {
++          int v = local_sole_write(c, ary);
++          if (v < 0) return argv;
++          const int *par = comp_parent_map(c);
++          int w = par[v];
++          const Scope *scope = comp_scope_of(c, ary);
++          if (w < 0 || !scope || par[w] != scope->body) return argv;
++          const char *nm = nt_str(nt, ary, "name");
++          for (int r = comp_kind_first(c, NK_LocalVariableReadNode); r >= 0; r = comp_kind_next(c, r)) {
++            if (r != ary && sp_streq(nt_str(nt, r, "name"), nm)) return argv;
++          }
++          lit = v;
++        }
++        ary = lit;
++      }
        if (ary < 0 || nt_kind(nt, ary) != NK_ArrayNode || nt_array_has_splat(nt, ary)) return argv;
        items = nt_arr(nt, ary, "elements", &count);
 +      /* A keyword hash inside an array is positional even at the end. */
@@ -34,7 +65,7 @@ index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67
      }
      if (!count) continue;
      if ((size_t)n + count > cap) {
-@@ -3253,6 +3255,7 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
+@@ -3253,6 +3275,7 @@ static const int *strict_new_args(const NodeTable *nt, const int *argv, int *arg
  
  static void strict_rbs_check_calls(Compiler *c) {
    int *expanded = NULL;
@@ -42,13 +73,14 @@ index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67
    const NodeTable *nt = c->nt;
    char _sn1[192], _sn2[192];
    unsigned char *param_reported = sp_xcalloc((size_t)(c->nscopes > 0 ? c->nscopes : 1) * 64, 1);
-@@ -3270,8 +3273,27 @@ static void strict_rbs_check_calls(Compiler *c) {
+@@ -3270,8 +3293,27 @@ static void strict_rbs_check_calls(Compiler *c) {
      if (mi < 0 || mi >= c->nscopes) continue;
      Scope *m = &c->scopes[mi];
      int argc; const int *argv = nt_call_args(nt, id, &argc);
 -    if (argv && sp_streq(name, "new") && nt_argv_has_splat(nt, argv, argc))
+-      argv = strict_new_args(nt, argv, &argc, &expanded);
 +    if (argv && sp_streq(name, "new") && nt_argv_has_splat(nt, argv, argc)) {
-       argv = strict_new_args(nt, argv, &argc, &expanded);
++      argv = strict_new_args(c, argv, &argc, &expanded);
 +      if (argv && nt_argv_has_splat(nt, argv, argc)) {
 +        /* Only waive a speculative widening if a direct splat that can
 +           reach this parameter is known to supply its declared type. */
@@ -71,7 +103,7 @@ index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67
      if (!argv || (argc > m->nparams && m->rest_idx < 0 && m->kwrest_idx < 0)) continue;
      ArgLayout L;
      call_layout(c, m, argv, argc, &L);
-@@ -3368,7 +3390,8 @@ static void strict_rbs_check_calls(Compiler *c) {
+@@ -3368,7 +3410,8 @@ static void strict_rbs_check_calls(Compiler *c) {
          }
        }
        if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i]) &&
@@ -81,7 +113,7 @@ index fd5103442b4d1eb4fb79a447b893a3501fe733b2..2083f6f53373e8e7853cfa4ea9f75d67
          const char *file = NULL; int ln = 0;
          seed_node_loc(nt, m->def_node, &file, &ln);
          fprintf(stderr,
-@@ -3381,6 +3404,7 @@ static void strict_rbs_check_calls(Compiler *c) {
+@@ -3381,6 +3424,7 @@ static void strict_rbs_check_calls(Compiler *c) {
        }
      }
    }

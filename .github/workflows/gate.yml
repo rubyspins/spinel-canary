@@ -15,9 +15,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: hash-parallel
-            base: 85d7e994899b9eae6cf5b4fd6e6fec502d4fc2ba
-            subject: 'Avoid a second compiler build during a multi-goal test run'
           - fix: dynamic-splat
             base: 35fae65a25b78ecf08892f8563ab8cbc8c55205b
             subject: 'Preserve positional Hash arguments and check unresolved constructor splats'
