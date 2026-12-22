@@ -1,10 +1,10 @@
 name: Schedule health
-on:
+'on':
   schedule:
     - cron: '47 * * * *'
   workflow_dispatch:
   workflow_run:
-    workflows: [Hourly compatibility]
+    workflows: [Spinel compatibility]
     types: [completed]
     branches: [main]
 concurrency:
@@ -16,15 +16,15 @@ jobs:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'schedule'
     runs-on: ubuntu-24.04
     steps:
-      - name: Check for a recent hourly run
+      - name: Check for a recent scheduled run
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          title="Hourly compatibility has not completed in three hours"
+          title="Spinel compatibility has not completed in five hours"
           previous=$(gh issue list --state open --limit 100 --json title,number,author --jq ".[] | select(.title==\"$title\" and .author.login==\"app/github-actions\") | .number")
           latest=$(gh api "repos/$GH_REPO/actions/workflows/hourly.yml/runs?event=schedule&status=completed&per_page=20" --jq '[.workflow_runs[] | select(.conclusion=="success" or .conclusion=="failure")][0].updated_at // empty')
-          if [[ -z "$latest" || $(( $(date +%s) - $(date -d "$latest" +%s) )) -gt 10800 ]]; then
+          if [[ -z "$latest" || $(( $(date +%s) - $(date -d "$latest" +%s) )) -ge 18000 ]]; then
             if [[ -z "$previous" ]]; then
               gh issue create --title "$title" --body "Check Actions permissions, runner availability, and the latest scheduled run."
             fi
