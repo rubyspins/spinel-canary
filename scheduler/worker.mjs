@@ -12,7 +12,7 @@ export default {
     const url = "https://api.github.com/repos/rubyspins/spinel-canary/actions/workflows/";
     const response = await fetch(url + workflow + "/dispatches", {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       headers: {
         Authorization: "Bearer " + env.DISPATCH_TOKEN,
         "User-Agent": "spinel-canary-timer",
