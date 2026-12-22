@@ -1,0 +1,23 @@
+name: Check upstream runtime baseline
+on:
+  push:
+    branches: [ci/upstream-gates]
+    paths: [.github/workflows/baseline.yml]
+permissions: {contents: read}
+jobs:
+  baseline:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: [310898de1ed225a159bb1ba2a237e4ab657946f9, 23213936becec9369d9dfefae4690a46cb29bc80]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: matz/spinel
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - run: make poly-cold-test CC=clang
