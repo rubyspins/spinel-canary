@@ -2,6 +2,7 @@ name: Spinel review checks
 on:
   push:
     branches: [ci/upstream-gates]
+    paths-ignore: [.github/workflows/baseline.yml]
 permissions:
   contents: read
 env:
