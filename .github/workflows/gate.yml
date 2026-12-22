@@ -17,10 +17,10 @@ jobs:
       matrix:
         include:
           - fix: class-type
-            base: 310898de1ed225a159bb1ba2a237e4ab657946f9
+            base: ef8ab4c1f5e2bd97c297eb298669f53bdf155662
             subject: 'Use the class name reader during inference as well as emission'
           - fix: hash-parallel
-            base: 310898de1ed225a159bb1ba2a237e4ab657946f9
+            base: ef8ab4c1f5e2bd97c297eb298669f53bdf155662
             subject: 'Avoid a second compiler build during a multi-goal test run'
     env:
       BASE: ${{ matrix.base }}
