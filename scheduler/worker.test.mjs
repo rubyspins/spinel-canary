@@ -11,7 +11,7 @@ test("dispatch only main without replay or repin inputs", async t => {
   t.mock.method(globalThis, "fetch", async (url, init) => {
     assert.equal(init.method, "POST");
     assert.equal(init.headers.Authorization, "Bearer test-only");
-    assert.equal(init.redirect, "error");
+    assert.equal(init.redirect, "manual");
     calls.push([url, JSON.parse(init.body)]);
     return new Response(null, {status: 204});
   });
@@ -31,4 +31,12 @@ test("reject missing configuration and surface HTTP failures without logging sec
   await assert.rejects(worker.scheduled({cron: "unknown"}, token), /configuration/);
   assert.equal(request.mock.callCount(), 0);
   await assert.rejects(worker.scheduled(tick, token), {message: "hourly.yml dispatch failed with HTTP 403"});
+});
+
+test("reject a redirect without forwarding the dispatch token", async t => {
+  const request = t.mock.method(globalThis, "fetch", async () =>
+    Response.redirect("https://example.org/", 302));
+  await assert.rejects(worker.scheduled({cron: "47 * * * *"}, token),
+    {message: "watch.yml dispatch failed with HTTP 302"});
+  assert.equal(request.mock.callCount(), 1);
 });
