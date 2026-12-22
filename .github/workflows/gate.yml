@@ -15,9 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: dynamic-splat
-            base: 35fae65a25b78ecf08892f8563ab8cbc8c55205b
-            subject: 'Preserve positional Hash arguments and check unresolved constructor splats'
+          - fix: class-type
+            base: 310898de1ed225a159bb1ba2a237e4ab657946f9
+            subject: 'Use the class name reader during inference as well as emission'
+          - fix: hash-parallel
+            base: 310898de1ed225a159bb1ba2a237e4ab657946f9
+            subject: 'Avoid a second compiler build during a multi-goal test run'
     env:
       BASE: ${{ matrix.base }}
       FIX: ${{ matrix.fix }}
@@ -65,8 +68,11 @@ jobs:
             make rbs-untyped-hash-alias-test
           else
             make -j4 all
-            make -j4 build/rbs-seed-results/strict_rbs_dynamic_new.res
-            grep -qx 1 build/rbs-seed-results/strict_rbs_dynamic_new.res
+            for n in cmethod_name_before_integer cmethod_name_before_toplevel cmethod_bare_name_in_interpolation; do
+              ruby --enable-frozen-string-literal test/$n.rb | diff -u test/$n.rb.expected -
+              bin/spinel test/$n.rb -o build/example
+              build/example | diff -u test/$n.rb.expected -
+            done
           fi
       - name: Run the full gate
         working-directory: spinel

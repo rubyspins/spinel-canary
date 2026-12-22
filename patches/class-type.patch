@@ -90,17 +90,16 @@ index bbe87e84bddbb8154b62a3d82030293669bd08de..a8df595c9019206b48a804906be26d75
  /* A call a visibility cell guards (CallPlan.vis_cell): main's def, which the lookup binds where
     its visibility only the run tells, runs unless the cell holds private, where the call
 diff --git a/src/codegen_internal.h b/src/codegen_internal.h
-index 6d2a76177e030bbe83fa3e0efeaf13833001424b..096b2a235f1915e7b2f2ffaa6cba52524d04b650 100644
 --- a/src/codegen_internal.h
 +++ b/src/codegen_internal.h
-@@ -954,7 +954,6 @@ extern CgFaceLive g_face_live;
+@@ -1011,7 +1011,6 @@
     the value in g_method_pr_var; a returning proc's body longjmps to the home
     frame named by g_proc_return_home (a C expr reading the proc's capture). */
  int cmethod_takes_self_cls(Compiler *c, const Scope *s);
 -int call_is_cmethod_class_name(Compiler *c, int id);   /* codegen_call_class.c */
  /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
  void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
- const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);
+ /* A receiver value already known at the call site, independent of the static owner. */
 diff --git a/test/cmethod_name_before_integer.rb b/test/cmethod_name_before_integer.rb
 new file mode 100644
 index 0000000000000000000000000000000000000000..916321a5d5da1158ee3ecdaa2498e07ea69f6616
