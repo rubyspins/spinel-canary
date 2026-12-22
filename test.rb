@@ -274,15 +274,16 @@ class CrubyFailureTest < Minitest::Test
 end
 
 class ScheduleTest < Minitest::Test
-  def test_five_hour_boundary
+  def watch(runs, actor: "", previous: "")
     workflow = YAML.safe_load_file(".github/workflows/watch.yml")
     script = workflow.dig("jobs","check","steps",0,"run")
-    stub = <<~SH
+    stub = <<~'SH'
       gh() {
         case "$1 $2" in
-          "issue list") ;;
-          "api "*event=schedule*status=completed*) echo "$LAST_RUN" ;;
+          "issue list") echo "$PREVIOUS" ;;
+          "api "*branch=main*event=$EVENT\&status=completed*) echo "$RUNS" ;;
           "issue create") echo alert ;;
+          "issue close") echo "close $3" ;;
           *) exit 2 ;;
         esac
       }
@@ -290,10 +291,25 @@ class ScheduleTest < Minitest::Test
         if [[ $1 == +%s ]]; then echo 20000; else echo "$2"; fi
       }
     SH
-    {"2001"=>0, "2000"=>1, ""=>1}.each do |last, expected|
-      output, status = Open3.capture2({"LAST_RUN"=>last}, "bash", "-ec", stub + script)
-      assert_equal expected, status.exitstatus
-      assert_equal expected == 1 ? "alert" : "", output.strip
-    end
+    env = {"TIMER_ACTOR"=>actor, "PREVIOUS"=>previous, "GH_REPO"=>"example/repo",
+           "EVENT"=>actor.empty? ? "schedule" : "workflow_dispatch",
+           "RUNS"=>JSON.generate(workflow_runs:runs)}
+    output, status = Open3.capture2(env, "bash", "-eo", "pipefail", "-c", stub + script)
+    [status.exitstatus, output.strip]
+  end
+
+  def test_five_hour_boundary
+    assert_equal [0, ""], watch([{conclusion:"success", updated_at:"2001"}])
+    assert_equal [1, "alert"], watch([{conclusion:"success", updated_at:"2000"}])
+    assert_equal [1, "alert"], watch([])
+  end
+
+  def test_only_matching_timer_can_clear_an_external_alert
+    run = {actor:{login:"timer"}, display_title:"External compatibility timer",
+           conclusion:"failure", updated_at:"2001"}
+    unrelated = [run.merge(actor:{login:"someone"}), run.merge(display_title:"Spinel compatibility"),
+                 run.merge(conclusion:"cancelled")]
+    assert_equal [1, ""], watch(unrelated, actor:"timer", previous:"3")
+    assert_equal [0, "close 3"], watch(unrelated + [run], actor:"timer", previous:"3")
   end
 end
