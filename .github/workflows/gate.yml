@@ -15,9 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: hash-combined
-            base: b1bd5211f33a27ee9a125f578fcbddaf5f47e55f
-            subject: 'Recheck the Hash test prerequisites when deps runs in the same invocation'
+          - fix: mixed-splat
+            base: d3ee1bd389e5645c8959e1f6a56ea3083ff362f3
+            subject: 'Preserve surrounding arguments when checking literal constructor splats'
     env:
       BASE: ${{ matrix.base }}
       FIX: ${{ matrix.fix }}
@@ -49,14 +49,13 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
-          make rbs-untyped-hash-alias-test | grep skipped
+          make deps
       - name: Check review examples
         working-directory: spinel
         run: |
-          set -o pipefail
-          make -j4 deps rbs-untyped-hash-alias-test | tee ../combined.log
-          grep -Fx 'rbs-untyped-hash-alias-test: pass' ../combined.log
-          make rbs-untyped-hash-alias-test
+          make -j4 all
+          make -j4 build/rbs-seed-results/strict_rbs_dynamic_new.res
+          grep -qx 1 build/rbs-seed-results/strict_rbs_dynamic_new.res
       - name: Run the full gate
         working-directory: spinel
         shell: bash
