@@ -29,3 +29,24 @@ Check changes with `ruby test.rb` and `actionlint`.
 Schedule health checks hourly at minute 47 and after scheduled runs. It alerts
 after five hours without a completed scheduled comparison. Manual runs do not
 clear the alert. GitHub can delay both schedules.
+
+## External scheduling
+
+The optional [Cloudflare Worker](scheduler/worker.mjs) dispatches the comparison
+every two hours and the watchdog hourly. It has no HTTP route. GitHub still
+runs the checks and its hourly watchdog remains a backup.
+
+1. Merge the workflow changes first. From `scheduler/`, run
+   `node --test worker.test.mjs` and confirm the target with `wrangler whoami`.
+2. Use a dedicated GitHub identity with a fine-grained token for this repository
+   only, with Actions write access. This permits dispatching other workflows in
+   this repository too. Set an expiry reminder. Keep it separate from the PR App.
+3. Run `wrangler deploy` and immediately run `wrangler secret put DISPATCH_TOKEN`
+   using the interactive prompt. Check the first watchdog dispatch in Actions.
+4. Set repository variable `CANARY_TIMER_ACTOR` to the exact GitHub login of the
+   token owner. This switches comparisons and alert tracking to the Worker.
+   Verify an **External compatibility timer** run on main and the next
+   **Schedule health** result. Allow for Cron Trigger propagation.
+
+To roll back, remove the variable to restore GitHub scheduling, then remove the
+Worker and revoke its token. Ordinary manual runs never count as timer runs.

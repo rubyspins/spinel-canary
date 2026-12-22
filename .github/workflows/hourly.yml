@@ -1,9 +1,14 @@
 name: Spinel compatibility
+run-name: >-
+  ${{ inputs.timer && github.actor == vars.CANARY_TIMER_ACTOR &&
+      !inputs.fork && !inputs.upstream && !inputs.repin &&
+      'External compatibility timer' || 'Spinel compatibility' }}
 'on':
   schedule:
     - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
+      timer: {description: 'External timer only', type: boolean, default: false}
       fork: {description: 'Optional fork SHA for a read-only historical run', type: string}
       upstream: {description: 'Optional upstream SHA for a read-only merge trial', type: string}
       repin: {description: 'Refresh eligible repin PRs today', type: boolean, default: false}
@@ -15,7 +20,11 @@ permissions:
 jobs:
   plan:
     permissions: {contents: read, actions: read}
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name != 'schedule' || vars.CANARY_TIMER_ACTOR == '') &&
+      (!inputs.timer || (github.actor == vars.CANARY_TIMER_ACTOR &&
+        !inputs.fork && !inputs.upstream && !inputs.repin))
     runs-on: ubuntu-24.04
     outputs:
       snapshot: ${{ steps.discover.outputs.snapshot }}
