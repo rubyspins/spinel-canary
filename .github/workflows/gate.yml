@@ -15,9 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: dropped-sync
-            base: 570c6fdea873861b3c4ba822364a3f6baafb2297
-            subject: 'Ignore instance_variable_set in dropped files during inference'
+          - fix: constructor-splat
+            base: 64857428190c14249244896be464ca7f24fb3447
+            subject: 'Check literal array splats at direct constructor calls under strict RBS'
     env:
       BASE: ${{ matrix.base }}
       FIX: ${{ matrix.fix }}
@@ -53,8 +53,9 @@ jobs:
       - name: Check review examples
         working-directory: spinel
         run: |
-          make -j4 rbs-seed-extractor lib/libspinel_rt.a
-          make -j4 dropped-file-ivar-set-test rbs-untyped-hash-alias-test
+          make -j4 all
+          make -j4 build/rbs-seed-results/strict_rbs_dynamic_new.res
+          grep -qx 1 build/rbs-seed-results/strict_rbs_dynamic_new.res
       - name: Run the full gate
         working-directory: spinel
         shell: bash
