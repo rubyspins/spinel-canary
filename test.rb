@@ -1,3 +1,4 @@
+require "open3"
 require "minitest/autorun"
 require "tmpdir"
 require "fileutils"
@@ -166,7 +167,10 @@ require_relative "run"
 class WorkflowTest < Minitest::Test
   def test_workflow
     workflow = YAML.safe_load_file(".github/workflows/hourly.yml")
-    assert_equal "17 * * * *", workflow.fetch("on").fetch("schedule").first.fetch("cron")
+    assert_equal [{"cron"=>"17 */2 * * *"}], workflow.dig("on","schedule")
+    watch = YAML.safe_load_file(".github/workflows/watch.yml")
+    assert_equal [workflow.fetch("name")], watch.dig("on","workflow_run","workflows")
+    assert_equal [{"cron"=>"47 * * * *"}], watch.dig("on","schedule")
     assert_equal "read", workflow.dig("permissions","contents")
     refute_includes File.read(".github/workflows/test.yml"), "secrets."
     refute_includes File.read(".github/workflows/test.yml"), "contents: write"
@@ -269,17 +273,27 @@ class CrubyFailureTest < Minitest::Test
   end
 end
 
-require_relative "schedule"
 class ScheduleTest < Minitest::Test
-  def test_fallback_checks_completed_schedules_only
-    now = Time.utc(2026, 12, 22, 3, 47)
-    run = {"event"=>"schedule", "status"=>"completed", "conclusion"=>"success",
-           "updated_at"=>(now - 1800).iso8601}
-    assert Canary.recent_schedule?([run], now)
-    assert Canary.recent_schedule?([run.merge("conclusion"=>"failure")], now)
-    refute Canary.recent_schedule?([run.merge("conclusion"=>"cancelled")], now)
-    refute Canary.recent_schedule?([run.merge("event"=>"workflow_dispatch")], now)
-    refute Canary.recent_schedule?([run.merge("updated_at"=>(now - 2700).iso8601)], now)
-    refute Canary.recent_schedule?([], now)
+  def test_five_hour_boundary
+    workflow = YAML.safe_load_file(".github/workflows/watch.yml")
+    script = workflow.dig("jobs","check","steps",0,"run")
+    stub = <<~SH
+      gh() {
+        case "$1 $2" in
+          "issue list") ;;
+          "api "*event=schedule*status=completed*) echo "$LAST_RUN" ;;
+          "issue create") echo alert ;;
+          *) exit 2 ;;
+        esac
+      }
+      date() {
+        if [[ $1 == +%s ]]; then echo 20000; else echo "$2"; fi
+      }
+    SH
+    {"2001"=>0, "2000"=>1, ""=>1}.each do |last, expected|
+      output, status = Open3.capture2({"LAST_RUN"=>last}, "bash", "-ec", stub + script)
+      assert_equal expected, status.exitstatus
+      assert_equal expected == 1 ? "alert" : "", output.strip
+    end
   end
 end

@@ -1,8 +1,7 @@
-name: Hourly compatibility
+name: Spinel compatibility
 'on':
   schedule:
-    - cron: '17 * * * *'
-    - cron: '47 * * * *'
+    - cron: '17 */2 * * *'
   workflow_dispatch:
     inputs:
       fork: {description: 'Optional fork SHA for a read-only historical run', type: string}
@@ -31,14 +30,7 @@ jobs:
         with: {persist-credentials: false}
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
-      - id: fallback
-        if: github.event.schedule == '47 * * * *'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh api "repos/$GITHUB_REPOSITORY/actions/workflows/hourly.yml/runs?event=schedule&status=completed&per_page=20" | ruby schedule.rb >> "$GITHUB_OUTPUT"
       - id: discover
-        if: steps.fallback.outputs.recent != 'true'
         run: ruby run.rb plan
         env:
           GH_TOKEN: ${{ github.token }}

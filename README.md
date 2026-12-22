@@ -1,12 +1,10 @@
 # Spinel canary
 
-At minute 17 each hour, compare RubySpins’ Spinel fork with a trial merge of
+At minute 17 of every even UTC hour, compare RubySpins’ Spinel fork with a trial merge of
 matz/spinel on Ubuntu x64 and arm64. Each build feeds the native checks in
 [matrix.yml](matrix.yml). Unchanged completed inputs skip. Interrupted jobs retry.
-A fallback at minute 47 checks for a missed run. It skips when a scheduled
-run completed in the past 45 minutes. Both schedules can be delayed.
 
-Use **Actions → Hourly compatibility** to rerun. A fork SHA alone selects the
+Use **Actions → Spinel compatibility** to rerun. A fork SHA alone selects the
 three historical downstream projects. An upstream SHA selects a trial merge
 against current projects. Both modes are read-only. Historical regressions
 checks four fixed revisions separately. Issues contain reproduction commands
@@ -27,5 +25,7 @@ Review the rolling fork PR first. Daily pin PRs use the actual tested fork
 commit. The manual repin option bypasses only the daily interval.
 All merges and releases stay manual.
 
-Check changes with `ruby test.rb` and `actionlint`. Schedule health flags a
-three-hour gap in completed runs. It rechecks after each scheduled run. Both workflows depend on GitHub Actions.
+Check changes with `ruby test.rb` and `actionlint`.
+Schedule health checks hourly at minute 47 and after scheduled runs. It alerts
+after five hours without a completed scheduled comparison. Manual runs do not
+clear the alert. GitHub can delay both schedules.
