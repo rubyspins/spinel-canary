@@ -1,11 +1,10 @@
-name: Spinel upstream gates
+name: Spinel review checks
 on:
   push:
     branches: [ci/upstream-gates]
 permissions:
   contents: read
 env:
-  BASE: 076e0ed7ebe7b0fb76b0cdba6612e1f9ce5fc54e
   CC: clang
 jobs:
   gate:
@@ -16,17 +15,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: hash-seed-alias
-            subject: 'fix: Preserve aliases when an untyped Hash seed changes representation'
-          - fix: dropped-ivar-write
-            subject: 'fix: Ignore instance_variable_set in dropped files during inference'
-          - fix: class-name-bytes
-            subject: 'fix: Use the emitted class name representation in interpolation'
-          - fix: speculative-new
-            subject: 'fix: Keep speculative new calls from contradicting unrelated initializer seeds'
-          - fix: ffi-dead-arm
-            subject: 'fix: Emit well-typed C for incompatible FFI arguments in dead branches'
+          - fix: hash-extractor
+            base: 570c6fdea873861b3c4ba822364a3f6baafb2297
+            subject: 'Prepare the RBS extractor for the Hash alias test and skip without a parser'
+          - fix: class-shadow
+            base: a2b0816bfe87253f7cf49be1f799589e30399d4b
+            subject: 'Prefer the class name over a top-level name method'
+          - fix: splat-probe
+            base: 64857428190c14249244896be464ca7f24fb3447
+            subject: Probe
     env:
+      BASE: ${{ matrix.base }}
       FIX: ${{ matrix.fix }}
       SUBJECT: ${{ matrix.subject }}
     steps:
@@ -46,6 +45,7 @@ jobs:
         working-directory: spinel
         run: |
           test "$(git rev-parse HEAD)" = "$BASE"
+          if [ "$FIX" = splat-probe ]; then exit 0; fi
           git apply --index "../patches/$FIX.patch"
           git diff --cached --check
           git diff --cached --stat
@@ -56,8 +56,36 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
+          if [ "$FIX" = hash-extractor ]; then
+            make rbs-untyped-hash-alias-test | grep 'skipped'
+          fi
           make deps
+      - name: Check review examples
+        working-directory: spinel
+        run: |
+          case "$FIX" in
+            class-shadow)
+              make -j4 bin/spinel lib/libspinel_rt.a
+              for n in cmethod_name_before_toplevel cmethod_bare_name_in_interpolation; do
+                ruby --enable-frozen-string-literal test/$n.rb | diff -u test/$n.rb.expected -
+                bin/spinel test/$n.rb -o build/example
+                build/example | diff -u test/$n.rb.expected -
+              done ;;
+            hash-extractor)
+              make -j4 rbs-untyped-hash-alias-test
+              mkdir -p build/sig
+              printf '%s\n' 'class Example' '  @data: Hash[untyped, untyped]' 'end' > build/sig/example.rbs
+              printf '%s\n' 'class Example' '  attr_reader :data' '  def initialize(k)' '    @data = {"x" => 1}' '    pool = {"a" => @data, "b" => 42}' '    @data = pool[k]' '  end' 'end' 'p Example.new("b").data' > build/example.rb
+              bin/spinel --strict-rbs --rbs build/sig build/example.rb -o build/example && build/example || echo 'Mixed lookup rejected' ;;
+            splat-probe)
+              make -j4 rbs-seed-extractor lib/libspinel_rt.a
+              sed 's/StrictDynNewJob.new(7)/StrictDynNewJob.new(*["bad"])/' test/rbs-seed/strict_rbs_dynamic_new.rb > build/splat.rb
+              for f in test/rbs-seed/strict_rbs_dynamic_new.rb build/splat.rb; do
+                bin/spinel "$f" --rbs test/rbs-seed/sig --strict-rbs -c -o build/out.c && echo "$f accepted" || echo "$f rejected"
+              done ;;
+          esac
       - name: Run the full gate
+        if: matrix.fix != 'splat-probe'
         working-directory: spinel
         shell: bash
         run: |
@@ -72,6 +100,7 @@ jobs:
             cat summary.txt >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Package only the verified changes
+        if: matrix.fix != 'splat-probe'
         working-directory: spinel
         run: |
           test "$(git write-tree)" = "$(cat ../expected-tree)"
