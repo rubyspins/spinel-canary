@@ -20,4 +20,4 @@ jobs:
           persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
-      - run: make poly-cold-test CC=clang
+      - run: make lib/spinel_rt_responds_generated.h && make poly-cold-test CC=clang
