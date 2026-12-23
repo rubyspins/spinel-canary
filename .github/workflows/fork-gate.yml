@@ -1,0 +1,54 @@
+# The full `make gate` of one rubyspins/spinel commit, its legs side by side.
+name: Fork gate
+on:
+  push:
+    branches: ['ci/gate-*']
+permissions:
+  contents: read
+concurrency:
+  group: fork-gate-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CC: clang
+  LANG: C.UTF-8
+  COMMIT: c8a8db82cc04722d235ad2eaa5a1ebfa31364d2f
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: corpus, run: gate-test}
+          - {name: properties, run: gate-props gate-method-table gate-mcu-defines}
+          - {name: programs, run: gate-bench gate-optcarrot gate-rubyboy gate-compile-time gate-pkg-ondemand}
+          - {name: ruby/spec 1, run: rubyspec-gate RUBYSPEC_SHARD=1/4}
+          - {name: ruby/spec 2, run: rubyspec-gate RUBYSPEC_SHARD=2/4}
+          - {name: ruby/spec 3, run: rubyspec-gate RUBYSPEC_SHARD=3/4}
+          - {name: ruby/spec 4, run: rubyspec-gate RUBYSPEC_SHARD=4/4}
+          - {name: ruby/spec library, run: rubyspec-library-gate}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: rubyspins/spinel
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - name: Build
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq lld
+          make deps
+          make -j4 all build/spinel-timeout
+      - name: Run ${{ matrix.name }}
+        shell: bash
+        run: |
+          set -o pipefail
+          make -k -j4 ${{ matrix.run }} RUBYSPEC_JOBS=4 2>&1 | tee gate.log
+      - if: always()
+        run: grep -E 'Tests:|Benchmarks:|rubyspec-gate\[|FAIL|^ERR|\*\*\*' gate.log | cut -c1-300 | tee -a "$GITHUB_STEP_SUMMARY" || true
