@@ -1,8 +1,8 @@
 diff --git a/src/codegen_call_operator.c b/src/codegen_call_operator.c
-index ef6294373c..a8c93eb756 100644
+index eaaed13be2..cfc5d84904 100644
 --- a/src/codegen_call_operator.c
 +++ b/src/codegen_call_operator.c
-@@ -2558,6 +2558,10 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
+@@ -2556,6 +2556,10 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
          buf_puts(&pcall, ", "); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
        }
        if (ty_is_object(pres)) emit_unbox_text(c, pres, pcall.p ? pcall.p : "sp_box_nil()", b);

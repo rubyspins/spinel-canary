@@ -1,12 +1,12 @@
-name: Upstream gates
+name: Fork gates
 on:
   push:
-    branches: [ci/upstream-gates-1224]
+    branches: [ci/fork-gates-1224]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 359eeb152bedcfc374f351997076f626349a1caf
+  BASE: 2cfd6f233814fe99c727a88b84c29fb30cb3c0a9
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -17,24 +17,8 @@ jobs:
       matrix:
         fix:
           - unmodified
-          - lookbehind-character-count
-          - kill-during-broadcast
-          - no-method-hash-key
-          - unplaced-module-boxed-call
-          - native-dispatch-argument-once
-          - own-allocate-not-instance
-          - late-include-bare-name
-          - kernel-name-too-many-args
-          - top-def-after-class-methods
-          - stored-block-iterator-call
-          - included-method-boxed-answer
-          - operator-answer-boxed-argument
-          - spin-cache-by-commit
-          - split-by-memory
-          - idle-thread-stacks
-          - net-http-uri-types
-          - zlib-deflate-speed
-          - ffi-struct-c-header
+          - self-in-bound-method-block
+          - own-operator-answer
     env:
       FIX: ${{ matrix.fix }}
     steps:
@@ -42,7 +26,7 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@v6
         with:
-          repository: matz/spinel
+          repository: rubyspins/spinel
           ref: ${{ env.BASE }}
           path: spinel
           fetch-depth: 2
