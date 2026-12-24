@@ -1,0 +1,2022 @@
+diff --git a/docs/FFI.md b/docs/FFI.md
+index 32408e34ae..4ad7e938a4 100644
+--- a/docs/FFI.md
++++ b/docs/FFI.md
+@@ -434,6 +434,14 @@ puts M.Point_get_x(pt)     # => 3
+ A struct pointer is a `:ptr`, so it can be handed to any `ffi_func`
+ argument declared that way -- which is how a C function fills one in.
+ 
++An optional third argument names a header declaring an existing C typedef.
++For example, `ffi_struct :div_t, [[:rem, :int]], "stdlib.h"` uses the full
++layout of `div_t` and exposes only its remainder. Use the exact C types
++of the selected fields. The C compiler checks each with C11 `_Generic`,
++so a typed pointer cannot be declared as `:ptr` (void pointer).
++The header is included in the generated translation unit. Avoid conflicting
++extern declarations. As with other structs, free each allocated pointer.
++
+ #### Passing a struct by value
+ 
+ An `ffi_func` argument or return spec that names an `ffi_struct` of the
+diff --git a/docs/internals/spin.md b/docs/internals/spin.md
+index c0d1f96d8b..f68a73062b 100644
+--- a/docs/internals/spin.md
++++ b/docs/internals/spin.md
+@@ -87,7 +87,7 @@ compiler resolves `require` against `packages/` beside its runtime (repo and
+ installed tree alike, through symlinked invocation). Packages-only
+ directories: `packages/<name>/` (pre-installed),
+ `vendor/packages/<name>-<version>/` in a project,
+-`$XDG_CACHE_HOME/spin/packages/<name>-<version>/` for fetches.
++`$XDG_CACHE_HOME/spin/packages/<name>-<version>-<commit>/` for fetches.
+ 
+ ### R2 — package format (implemented)
+ 
+diff --git a/docs/spin.md b/docs/spin.md
+index d175460e07..f6c760f2b9 100644
+--- a/docs/spin.md
++++ b/docs/spin.md
+@@ -255,7 +255,8 @@ the next `spin lock` rewrites the pin.
+ ### Offline and vendoring
+ 
+ Fetched packages live in a shared cache (`$XDG_CACHE_HOME/spin/packages/`),
+-keyed by the commit SHA. `spin vendor` copies the resolved tree into
++named by version and commit, so projects pinning different commits of one version share
++it. `spin vendor` copies the resolved tree into
+ `vendor/packages/` for hermetic builds; with `SPIN_OFFLINE=1`, resolution uses
+ only the cache and `vendor/` -- nothing touches the network.
+ 
+diff --git a/lib/regexp/re_compile.c b/lib/regexp/re_compile.c
+index 49b448bfbf..88dd1e7f42 100644
+--- a/lib/regexp/re_compile.c
++++ b/lib/regexp/re_compile.c
+@@ -2648,7 +2648,8 @@ flen_push(mrb_state *mrb, flen_stack *s, const flen_frame *f)
+  * subject needs, one per consuming instruction since such a subject
+  * advances one byte whatever the instruction is, and stores in *chars_out
+  * the character count a UTF-8 subject needs. Returns -1 if the sub-pattern
+- * has no fixed width (a quantifier, or a fork whose arms disagree).
++ * has no fixed width (a quantifier, or a fork whose arms disagree in
++ * characters).
+  *
+  * A measure the walk cannot finish before taking another stands on `stack`
+  * rather than in a C frame of its own, so a body forking as often as it is
+@@ -2856,8 +2857,14 @@ fixed_len_walk(re_compiler *c, uint32_t start, uint32_t end, int *chars_out,
+       goto enter;
+     }
+     default: {  /* FLEN_ARM_B */
+-      if (r_len != f->a_len || r_chars != f->a_chars) goto fail;
+-      r_len = f->len + f->a_len;
++      /* Arms agree by the unit the rewind counts in, a character:
++         `(?<=(?:р|a)c)` is two whichever arm runs, though its bytes differ.
++         A BINARY pattern's unit is the byte. The bytes serve a binary
++         subject, in which an arm past ASCII matches nothing, so the fewest,
++         an ASCII arm's own, are the ones that count. */
++      mrb_bool bytes = c->binary || (c->orig_flags & (RE_FLAG_NOENCODING | RE_FLAG_ENC_BINARY));
++      if (r_chars != f->a_chars || (bytes && r_len != f->a_len)) goto fail;
++      r_len = f->len + (r_len < f->a_len ? r_len : f->a_len);
+       r_chars = f->chars + f->a_chars;
+       goto unwind;
+     }
+diff --git a/lib/sp_sched.c b/lib/sp_sched.c
+index d29331c24f..97086182f7 100644
+--- a/lib/sp_sched.c
++++ b/lib/sp_sched.c
+@@ -24,6 +24,8 @@
+ #ifdef __linux__
+ #include <sys/prctl.h>  /* PR_SET_NAME (the sweeper threads' name) */
+ #include <link.h>       /* dl_iterate_phdr (the static TLS size, for a thread's stack) */
++#include <sys/mman.h>   /* madvise (a new thread's unused tables) */
++#include "sp_exc_ctx.h" /* the handler stacks' depths */
+ #endif
+ #include <sys/wait.h>   /* waitpid (sp_sched_wait_child) */
+ #include <signal.h>     /* preemption signal (SIGURG by default) */
+@@ -155,6 +157,28 @@ static pthread_mutex_t g_reg_lock = PTHREAD_MUTEX_INITIALIZER;
+ #else
+ #define SP_WL_YIELD() sched_yield()
+ #endif
++/* Hand back the memory of this thread's big per-worker tables: the root stack
++   and the handler and catch stacks, 1.1 MB together, sized for the deepest
++   recursion and all but empty in a server. glibc writes zeros over a new
++   thread's whole static TLS, so every worker, sweeper and helper held all of
++   it resident. Called first thing in a thread, while the tables are still
++   zeros, which is what the pages read as when they come back. musl and macOS
++   leave them untouched until used. */
++#if defined(__linux__) && defined(__GLIBC__)
++extern SP_TLS jmp_buf sp_exc_stack[SP_EXC_STACK_MAX], sp_catch_stack[SP_CATCH_STACK_MAX];   /* lib/sp_exc.c */
++static void sp_thread_table_release(void *table, size_t len) {
++  uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
++  uintptr_t lo = ((uintptr_t)table + page - 1) & ~(page - 1), hi = ((uintptr_t)table + len) & ~(page - 1);
++  if (hi > lo) madvise((void *)lo, hi - lo, MADV_DONTNEED);
++}
++static void sp_thread_tables_release(void) {
++  sp_thread_table_release(sp_gc_roots, sizeof sp_gc_roots);
++  sp_thread_table_release(sp_exc_stack, sizeof sp_exc_stack);
++  sp_thread_table_release(sp_catch_stack, sizeof sp_catch_stack);
++}
++#else
++static void sp_thread_tables_release(void) {}
++#endif
+ static inline void wl_lock(sp_wlock *l) {
+   int spins = 0;
+   while (SP_ATOMIC_EXCHANGE(l, 1, __ATOMIC_ACQUIRE))
+@@ -2825,6 +2849,7 @@ static void sp_cs_help_run(void) {
+   sp_cs_finish(ran);
+ }
+ static void *sp_cs_sweeper_main(void *arg) {
++  sp_thread_tables_release();
+   (void)arg;
+   sigset_t blk; sigemptyset(&blk); sigaddset(&blk, g_preempt_sig);
+   pthread_sigmask(SIG_BLOCK, &blk, NULL);
+@@ -3064,6 +3089,7 @@ static void sp_sched_par_sweep(void) {
+    than the inline trim used to leave. Trimming promptly after the request,
+    which follows the sweep, hands back what the sweep freed. */
+ static void *sp_trim_thread_main(void *arg) {
++  sp_thread_tables_release();
+   (void)arg;
+   sigset_t blk; sigemptyset(&blk); sigaddset(&blk, g_preempt_sig);
+   pthread_sigmask(SIG_BLOCK, &blk, NULL);
+@@ -4246,6 +4272,7 @@ static int sp_sysmon_missed_start(int busy) {
+   return 0;
+ }
+ static void *sp_sysmon_main(void *arg) {
++  sp_thread_tables_release();
+   (void)arg;
+   /* The monitor must never field a preemption signal itself. */
+   sigset_t blk; sigemptyset(&blk); sigaddset(&blk, g_preempt_sig);
+@@ -5085,6 +5112,7 @@ static int sp_worker_unlocked(int wid) {
+ }
+ 
+ static void *sp_worker_main(void *arg) {
++  sp_thread_tables_release();
+   int wid = (int)(intptr_t)arg;
+   sp_worker_id = wid;          /* TLS: read only by this worker */
+   cnt_claim(wid);              /* its run counts (cnt_add) */
+@@ -5739,10 +5767,9 @@ static void sp_thread_raise_main_locked(const char *cls, const char *msg, void *
+     fputs("unhandled exception: out of memory\n", stderr);
+     _exit(1);
+   }
+-  if (SP_TH_STATE(t) == SP_TH_BLOCKED) {
+-    sp_sched_unpark(t);
++  /* (a waker that took main off its list first owns the wake: sp_thread_deliver) */
++  if (SP_TH_STATE(t) == SP_TH_BLOCKED && sp_sched_unpark(t))
+     SP_TH_SET_STATE(t, SP_TH_RUNNABLE);
+-  }
+   /* A main that runs has no wait to be woken from: it is asked to its next
+      safe point, as the monitor asks it past a quantum, and the raise fires
+      there (sp_safepoint_preempt), as CRuby raises it at the thread's next
+@@ -5808,12 +5835,17 @@ static void sp_thread_deliver(sp_thread *t, int is_kill,
+      registration locked prevents its data from expiring during delivery. */
+   if (t->cext_unblock) t->cext_unblock(t->cext_unblock_data);
+ #endif
+-  if (SP_TH_STATE(t) == SP_TH_BLOCKED) {
+-    sp_sched_unpark(t);
+-    /* runq_requeue, not rq_push: a STARTED thread is pinned to its home
+-       worker's TLS (home_wid) and must not resume on another worker. */
++  /* Woken only if it was still on a list. A waker that took it off first
++     (ConditionVariable#broadcast collects its waiters, then wakes them) owns
++     the wake, as for a timer (sp_sched_timer_expire), and the inject fires
++     when it runs. Woken here as well, it could run on and park again, on the
++     Mutex say, before the waker's own wake reached it: that one then ran it
++     while it was still linked, and its next park broke the list, so the
++     threads behind it slept for good.
++     (runq_requeue, not rq_push: a STARTED thread is pinned to its home
++     worker's TLS (home_wid) and must not resume on another worker.) */
++  if (SP_TH_STATE(t) == SP_TH_BLOCKED && sp_sched_unpark(t))
+     sched_make_runnable(t);
+-  }
+   /* RUNNABLE threads are already queued; the inject fires when they run. */
+   SCHED_UNLOCK();
+ }
+@@ -6821,6 +6853,7 @@ static int *g_off_pipes, g_off_npipes, g_off_cpipes;   /* free pipes: read, writ
+ enum { SP_OFFLOAD_MAX_THREADS = 64 };
+ 
+ static void *sp_offload_main(void *u) {
++  sp_thread_tables_release();
+   (void)u;
+   sp_mutex_rt_lock(&g_off_mu);
+   for (;;) {
+diff --git a/mk/test.mk b/mk/test.mk
+index bd6603538f..0da0c76ea9 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -1656,6 +1656,12 @@ reject-test: string-minus-reject-test $(SPINEL)
+ 	  echo "reject-test: FAIL (string_split_local_each_rescue_modifier_retry compiled)"; ok=0; \
+ 	else grep -q "unsupported retry (outside rescue)" "$$tmp/r.out" || \
+ 	  { echo "reject-test: FAIL (string_split_local_each_rescue_modifier_retry rejected without saying why)"; head -5 "$$tmp/r.out"; ok=0; }; fi; \
++	t=test/reject/ffi_struct_header_path.rb; \
++	if $(SPINEL) "$$t" -c -o "$$tmp/r.c" >"$$tmp/r.out" 2>&1 || ! grep -q 'relative C header' "$$tmp/r.out"; then \
++	  echo "reject-test: FAIL (ffi_struct header path)"; head -5 "$$tmp/r.out"; ok=0; fi; \
++	t=test/reject/ffi_struct_header_type.rb; \
++	if $(SPINEL) "$$t" -o "$$tmp/fsh" >"$$tmp/r.out" 2>&1 || ! grep -q 'ffi_struct div_t.rem type mismatch' "$$tmp/r.out"; then \
++	  echo "reject-test: FAIL (ffi_struct field mismatch)"; head -5 "$$tmp/r.out"; ok=0; fi; \
+ 	t=test/reject/ffi_source_undeclared_call.rb; \
+ 	if $(SPINEL) "$$t" -o "$$tmp/fsu" >"$$tmp/r.out" 2>&1; then \
+ 	  echo "reject-test: FAIL (an ffi_source call to an undeclared function built)"; ok=0; \
+diff --git a/src/analyze.c b/src/analyze.c
+index e63dfae823..6688df7f56 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -2846,7 +2846,10 @@ void compute_instantiated(Compiler *c, int early) {
+            and the float it returns widened an unrelated hot loop's Struct
+            field reads to poly (#4460). */
+         Scope *encl = comp_scope_of(c, id);
+-        if (ci >= 0 && (!encl || encl->reachable)) c->classes[ci].instantiated = 1;
++        /* (an `allocate` of the program's own is a method like any other, and
++           makes no object of the class or module it is called on) */
++        int own = ci >= 0 && sp_streq(name, "allocate") && cplan_own_allocate(c, id, ci);
++        if (ci >= 0 && !own && (!encl || encl->reachable)) c->classes[ci].instantiated = 1;
+         /* a constant holding a class value (`K = make`) is a Class value
+            known only at run time, as a variable's below; ahead of the
+            fixpoint, one whose writes may hold a class (no slot type yet) */
+diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
+index b4cdaeeea5..bc94b8046a 100644
+--- a/src/analyze_desugar.c
++++ b/src/analyze_desugar.c
+@@ -3543,7 +3543,7 @@ int desugar_kernel_reopen(Compiler *c) {
+ typedef struct {
+   const char *name;
+   unsigned char has_def, reads_self, is_public, is_private, def_public, sub_public, late_public, seen_def, blocked, ie_called, captured,
+-                cmethod_named, foreign_called, self_via;
++                cmethod_named, inst_named, late_called, foreign_called, self_via;
+ } TpoEntry;
+ 
+ /* The entries by name, each at the index it was added at (desugar_top_public_object's one list, cleared as it
+@@ -3948,11 +3948,11 @@ static int tpo_should_promote(const TpoEntry *e) {
+   return (e->is_public && (e->reads_self || e->late_public)) ||
+          (e->reads_self && (e->ie_called || e->captured)) ||
+          (e->self_via && e->foreign_called) ||
+-         (e->cmethod_named && e->ie_called) ||
++         (e->cmethod_named && e->ie_called) || (e->inst_named && e->late_called) ||
+          e->sub_public || (e->has_def >= 2 && e->is_public && e->is_private);
+ }
+ 
+-static void tpo_mark_ie_block_calls(const NodeTable *nt, int id, TpoEntry *ents, int nent) {
++static void tpo_mark_ie_block_calls(const NodeTable *nt, int id, TpoEntry *ents, int nent, int late) {
+   if (id < 0) return;
+   NodeKind k = nt_kind(nt, id);
+   if (k == NK_DefNode || k == NK_ClassNode || k == NK_ModuleNode || k == NK_SingletonClassNode) return;
+@@ -3960,17 +3960,27 @@ static void tpo_mark_ie_block_calls(const NodeTable *nt, int id, TpoEntry *ents,
+     int recv = nt_ref(nt, id, "receiver");
+     if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) {
+       int ei = tpo_find(ents, nent, nt_str(nt, id, "name"));
+-      if (ei >= 0) ents[ei].ie_called = 1;
++      if (ei >= 0) { ents[ei].ie_called = 1; ents[ei].late_called |= late; }
+     }
+   }
+   for (int i = 0, nr = nt_num_refs(nt, id); i < nr; i++)
+-    tpo_mark_ie_block_calls(nt, nt_ref_at(nt, id, i), ents, nent);
++    tpo_mark_ie_block_calls(nt, nt_ref_at(nt, id, i), ents, nent, late);
+   for (int i = 0, na = nt_num_arrs(nt, id); i < na; i++) {
+     int n = 0; const int *a = nt_arr_at(nt, id, i, &n);
+-    for (int j = 0; j < n; j++) tpo_mark_ie_block_calls(nt, a[j], ents, nent);
++    for (int j = 0; j < n; j++) tpo_mark_ie_block_calls(nt, a[j], ents, nent, late);
+   }
+ }
+ 
++/* May block bl be one an instance_exec or instance_eval of `&x` runs: any but the literal block of such a call, and
++   the blocks in it, whose self the call's own receiver gives. */
++static int tpo_block_runs_late(const NodeTable *nt, const int *par, int bl) {
++  for (int p = bl; p >= 0; p = par[p]) {
++    int call = nt_kind(nt, p) == NK_BlockNode ? par[p] : -1;
++    if (call >= 0 && nt_kind(nt, call) == NK_CallNode && nt_name_is2(nt, call, SYM_INSTANCE_EVAL, SYM_INSTANCE_EXEC)) return 0;
++  }
++  return 1;
++}
++
+ /* Does call id, with no receiver or on self, run on a self other than main: in a class, module or singleton class
+    body (a method of one too), in the block of a call that runs it on a class or another object (Class.new,
+    class_eval, define_method and kin), or in a top-level def that itself runs on such a self (ents' foreign_called,
+@@ -4276,7 +4286,10 @@ int desugar_top_public_object(Compiler *c) {
+   }
+   /* Where a class method shares the name, ie_rself_cmethod_call gives a
+      bare call the block's self. An ordinary object must still find the
+-     top-level def on Object, even if its body never reads self. */
++     top-level def on Object, even if its body never reads self. So must
++     one without an instance method of the name, in a block that runs
++     later: on Object the def is the last method the call finds, whatever
++     class hides its own. */
+   const int *par = nt_parents(nt);
+   NT_FOREACH_KIND(nt, NK_DefNode, id) {
+     int ei = tpo_find(ents, nent, nt_str(nt, id, "name"));
+@@ -4289,15 +4302,16 @@ int desugar_top_public_object(Compiler *c) {
+       int owner = par[id];
+       while (owner >= 0 && !nt_is_scope_owner_kind(nt_kind(nt, owner))) owner = par[owner];
+       if (owner >= 0 && nt_kind(nt, owner) == NK_SingletonClassNode) ents[ei].cmethod_named = 1;
++      else if (owner >= 0 && (nt_kind(nt, owner) == NK_ClassNode || nt_kind(nt, owner) == NK_ModuleNode)) ents[ei].inst_named = 1;
+     }
+   }
+   int need_ie_scan = 0;
+   for (int i = 0; i < nent && !need_ie_scan; i++)
+-    if (ents[i].has_def && !ents[i].blocked && (ents[i].reads_self || ents[i].cmethod_named) &&
++    if (ents[i].has_def && !ents[i].blocked && (ents[i].reads_self || ents[i].cmethod_named || ents[i].inst_named) &&
+         !tpo_should_promote(&ents[i]))
+       need_ie_scan = 1;
+   if (need_ie_scan) {
+-    int has_ie = 0, has_main_sg = 0;
++    int has_ie = 0, has_late = 0, has_main_sg = 0;
+     unsigned char *seen = sp_xcalloc((size_t)nt_nroots(nt), 1);
+     int *declared = sp_xcalloc((size_t)nt->sym_count + 1, sizeof *declared);
+     for (int r = 0; r < nt_nroots(nt) && !has_main_sg; r++)
+@@ -4306,14 +4320,17 @@ int desugar_top_public_object(Compiler *c) {
+     free(seen);
+     if (!has_main_sg) {
+       NT_FOREACH_KIND(nt, NK_CallNode, cid) {
+-        if (nt_name_is2(nt, cid, SYM_INSTANCE_EVAL, SYM_INSTANCE_EXEC)) { has_ie = 1; break; }
++        if (!nt_name_is2(nt, cid, SYM_INSTANCE_EVAL, SYM_INSTANCE_EXEC)) continue;
++        has_ie = 1;
++        int blk = nt_ref(nt, cid, "block");
++        if (blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) { has_late = 1; break; }
+       }
+     }
+     if (has_ie) {
+       NT_FOREACH_KIND(nt, NK_BlockNode, bl)
+-        tpo_mark_ie_block_calls(nt, nt_ref(nt, bl, "body"), ents, nent);
++        tpo_mark_ie_block_calls(nt, nt_ref(nt, bl, "body"), ents, nent, has_late && tpo_block_runs_late(nt, par, bl));
+       NT_FOREACH_KIND(nt, NK_LambdaNode, bl)
+-        tpo_mark_ie_block_calls(nt, nt_ref(nt, bl, "body"), ents, nent);
++        tpo_mark_ie_block_calls(nt, nt_ref(nt, bl, "body"), ents, nent, has_late && tpo_block_runs_late(nt, par, bl));
+     }
+   }
+   /* (a self-reading def a class body, a method or a block run on another self calls: self is that one, which a
+@@ -9559,10 +9576,11 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
+   if (argc > 16 || nt_argv_has_splat(nt, argv, argc) || (kwh >= 0 && !cvb_mask_call(nt, id) && cvb_kwh_spreads(nt, kwh)) ||
+       bop_class_answers(nm, argc, 0)) return 0;
+   for (int a = 0; a < argc; a++) if (nt_kind(nt, argv[a]) == NK_BlockArgumentNode) return 0;
+-  /* a Kernel function given fewer arguments than it takes (spawn, exec, load, select, putc with none): its
+-     arm is CRuby's ArgumentError, written out, as the call would lose its receiver (desugar_kernel_recv)
+-     to a bare call no lowering takes -- a program's own `rel.spawn` or `item.load` was refused */
+-  const char *kernel_short = kernel_fn_too_few(nm, argc);
++  /* a Kernel function given a count of arguments it does not take (spawn, exec, load, select, putc with none, a
++     dataset's `select` of six columns): its arm is CRuby's ArgumentError, written out, as the call would lose its
++     receiver (desugar_kernel_recv) to a bare call no lowering takes -- a program's own `rel.spawn` or `item.load`
++     was refused */
++  const char *kernel_count = kernel_fn_miscounted(nm, argc);
+   const char **arms = NULL;
+   int *armk = NULL;
+   int na = 0, cap = 0, time_arm = 0;
+@@ -9733,7 +9751,7 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
+     int kc2 = nt_clone_subtree(nt, kc);
+     if (kref != CLASS_REF_NONE) comp_node_set_class(c, kc2, kref);
+     int arm;
+-    if (kernel_short && armk[i] < 0 && sp_streq(arms[i], "Kernel")) arm = cvb_argument_error(c, argc, kernel_short);
++    if (kernel_count && armk[i] < 0 && sp_streq(arms[i], "Kernel")) arm = cvb_argument_error(c, argc, kernel_count);
+     else {
+       arm = nt_clone_subtree(nt, id);
+       nt_node_set_ref(nt, arm, "receiver", kc2);
+@@ -52263,6 +52281,24 @@ static int mm_object_builtin_answers(const char *nm) {
+   for (int i = 0; object_ivar_reflections[i]; i++) if (sp_streq(nm, object_ivar_reflections[i])) return 1;
+   return object_instance_method_name(nm) || builtin_object_method_known(nm) || is_kernel_module_function(nm);
+ }
++/* Is nm, a method of root class cls that the load record does not place before call id, missing for the call: 0 only
++   where an include gave it. The copy's def is made by the compiler and has no point, so the includes in cls whose
++   module has nm are asked: unless every one runs after the call's last run, the copy's guard decides at run time. */
++static int mm_include_unmade(Compiler *c, int id, int cls, const char *nm) {
++  int n = 0;
++  const LrMixin *mx = elab_class_mixins(c, cls, &n);
++  ElabWindow w;
++  int framed = elab_plan_enter(c, id);
++  int closed = elab_call_window(c, id, &w) == ELAB_YES && w.closed, unmade = 1;
++  for (int j = 0; j < n && unmade; j++) {
++    int m = mx[j].kind == LR_INCLUDE ? elab_mixin_module(c, &mx[j]) : -1;
++    if (m < 0 || call_target(c, -1, m, nm, 0, NULL) < 0) continue;
++    int o = closed ? elab_cmp(elab_point_of(c, mx[j].node), w.to) : PROG_UNKNOWN;
++    unmade = o == PROG_SAME || o == PROG_AFTER;
++  }
++  if (framed) elab_plan_leave(c);
++  return unmade;
++}
+ /* Does self (an instance of a class, a class value's side, or BARE_SELF_ANY for every object that reaches Object)
+    answer nm without method_missing past its own chain: a method of the roots every object has, a top-level def among
+    them, as the bare-call owner finds it (cplan_root_answers), else Object's or Kernel's method? The part of
+@@ -52277,7 +52313,8 @@ static int mm_object_answers_of(Compiler *c, int id, const char *nm, int ra, int
+   int cls = mi >= 0 ? c->scopes[mi].class_id : -1, def = mi >= 0 ? c->scopes[mi].def_node : -1;
+   /* (a Kernel reopening's def hoisted to the top level, kernel_def, is the reopening's) */
+   int reopen = cls >= 0 ? cls == oc || cls == kc : def >= 0 && nt_int(c->nt, def, "kernel_def", 0);
+-  if (id >= 0 && reopen && !elab_def_before_call(c, id, def)) return mm_object_builtin_answers(nm);
++  if (id >= 0 && reopen && !elab_def_before_call(c, id, def) && (cls < 0 || mm_include_unmade(c, id, cls, nm)))
++    return mm_object_builtin_answers(nm);
+   return 1;
+ }
+ /* See analyze_internal.h. */
+diff --git a/src/analyze_ie.c b/src/analyze_ie.c
+index bd75a6271c..75a9834056 100644
+--- a/src/analyze_ie.c
++++ b/src/analyze_ie.c
+@@ -1592,6 +1592,12 @@ static int ie_rself_name_builtin(Compiler *c, const char *nm) {
+          builtin_some_class_answers_ahead_of(nm, "Object");
+ }
+ 
++/* A call is copied into two arms only without a block, which would be two literals. */
++static int ie_rself_has_block(const NodeTable *nt, int n) {
++  return nt_subtree_has_kind(nt, n, NK_BlockNode) || nt_subtree_has_kind(nt, n, NK_LambdaNode) ||
++         nt_subtree_has_kind(nt, n, NK_BlockArgumentNode);
++}
++
+ /* Is receiverless call n to nm self's for a class-side reader (`class << self; attr_accessor :config; end`)?
+    Beside a top-level def of the name the form asks self.respond_to?(:nm) (ie_rself_give_self): a call that holds
+    a block has no such form, and a reader that is not public answers false there, so both keep the def. */
+@@ -1606,8 +1612,27 @@ static int ie_rself_reader_asked(Compiler *c, int n, const char *nm) {
+     for (int i = 0; i < ci->nxcm_vis; i++) closed |= sp_streq(ci->xcm_vis_names[i], nm) && ci->xcm_vis_kinds[i] != SP_VIS_PUBLIC;
+   }
+   if (!reader || call_target(c, n, -1, nm, CT_TOP | CT_INCLUDED, NULL) < 0) return reader;
+-  return !closed && !nt_subtree_has_kind(nt, n, NK_BlockNode) && !nt_subtree_has_kind(nt, n, NK_LambdaNode) &&
+-         !nt_subtree_has_kind(nt, n, NK_BlockArgumentNode);
++  return !closed && !ie_rself_has_block(nt, n);
++}
++
++/* Does only a top-level def that is no method of Object answer call n beside the classes' methods? A module included
++   at the top level, or a def that reads self (desugar_top_public_object), is Object's, which any object reaches. */
++static int ie_rself_top_only(Compiler *c, int n) {
++  const char *nm = nt_str(c->nt, n, "name");
++  if (call_target(c, n, -1, nm, CT_TOP, NULL) < 0) return 0;
++  for (int si = 1; si < c->nscopes; si++) {
++    const Scope *sc = &c->scopes[si];
++    if (!sc->is_cmethod && sc->class_id >= 0 && sc->class_id != c->toplevel_class && sp_streq(sc->name, nm) &&
++        is_object_root(c->classes[sc->class_id].name)) return 0;
++  }
++  return 1;
++}
++
++/* Does a class of the program keep a method of the name private or protected? respond_to? denies such a method. */
++static int ie_rself_name_hidden(Compiler *c, const char *nm) {
++  for (int k = 0; k < c->nclasses; k++)
++    if (k != c->toplevel_class && comp_method_vis(&c->classes[k], nm) != SP_VIS_PUBLIC) return 1;
++  return 0;
+ }
+ 
+ /* The self_call marker tracks receiver identity through rebinding, rather
+@@ -1709,8 +1734,7 @@ static void ie_rself_give_self(Compiler *c, int n, int bound) {
+   int ask_self = builtin && nt_vcall(nt, n) && ie_rself_name_missing(c, nt_str(nt, n, "name"));
+   if ((selfish || ie_rself_cmethod_call(c, n)) && nt_ref(nt, n, "receiver") < 0 && !ask_self &&
+       !main_only && ((!bound && builtin) || call_target(c, n, -1, nt_str(nt, n, "name"), CT_TOP | CT_INCLUDED, NULL) >= 0) &&
+-      !nt_subtree_has_kind(nt, n, NK_BlockNode) && !nt_subtree_has_kind(nt, n, NK_LambdaNode) &&
+-      !nt_subtree_has_kind(nt, n, NK_BlockArgumentNode)) {
++      !ie_rself_has_block(nt, n)) {
+     int base = nt->count;
+     int on_self = nt_clone_subtree(nt, n), on_maker = nt_clone_subtree(nt, n);
+     int pred = nt_new_node(nt, "CallNode"), st1 = nt_new_node(nt, "StatementsNode");
+@@ -1719,8 +1743,13 @@ static void ie_rself_give_self(Compiler *c, int n, int bound) {
+     /* (a builtin's name a top-level def answers too is self's where the
+        bound self answers it, a String's `size`, and the def's on an object
+        of the program with no method of the name, as it was: the test is
+-       `__rself_bound && self.respond_to?(:m)`; so is a class-side reader's) */
+-    int asks = (builtin || ie_rself_reader_only(c, n)) && call_target(c, n, -1, nt_str(nt, n, "name"), CT_TOP | CT_INCLUDED, NULL) >= 0;
++       `__rself_bound && self.respond_to?(:m)`; so is a class-side reader's.
++       So is a name some class of the program has: an object of another class
++       reaches the def. Where a class may hide its method, which respond_to?
++       then denies, self's is called) */
++    int asks = builtin || ie_rself_reader_only(c, n)
++                 ? call_target(c, n, -1, nt_str(nt, n, "name"), CT_TOP | CT_INCLUDED, NULL) >= 0
++                 : ie_rself_top_only(c, n) && !ie_rself_name_hidden(c, nt_str(nt, n, "name"));
+     int ask[5] = { -1, -1, -1, -1, -1 };
+     static const char *const ask_kinds[5] = { "AndNode", "CallNode", "SelfNode", "ArgumentsNode", "SymbolNode" };
+     for (int i = 0; asks && i < 5; i++) if ((ask[i] = nt_new_node(nt, ask_kinds[i])) < 0) asks = 0;
+@@ -1857,7 +1886,15 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
+   int prot = direct && k == NK_CallNode && nt_ref(nt, n, "receiver") >= 0 &&
+              nt_kind(nt, nt_ref(nt, n, "receiver")) != NK_SelfNode && nt_str(nt, n, "name") &&
+              elab_method_may_be_protected(c, nt_str(nt, n, "name"));
+-  int r0 = missing && direct ? 1 : missing ? (nested == IE_IN_ITERATOR ? IE_ITER_IVAR : IE_SELF_NESTED) :
++  /* A method of the rebound object called in an iterator's block goes through the holder too. (`binding` is the
++     block's own and takes no receiver; a name a top-level def answers too asks the object first, ie_rself_nested_ask) */
++  int held = selfish && nested == IE_IN_ITERATOR && !ie_rself_cmethod_call(c, n) && !nt_int(nt, n, "rself_maker", 0) &&
++             !sp_streq(nt_str(nt, n, "name"), "binding");
++  int held_top = held && ie_rself_top_only(c, n);
++  if (held_top && (ie_rself_name_hidden(c, nt_str(nt, n, "name")) || ie_rself_has_block(nt, n))) held = 0;
++  if (held) nt_node_set_int((NodeTable *)nt, n, "ie_nested_call", held_top ? 2 : 1);
++  int r0 = held ? IE_ITER_IVAR :
++           missing && direct ? 1 : missing ? (nested == IE_IN_ITERATOR ? IE_ITER_IVAR : IE_SELF_NESTED) :
+            selfish ? (direct ? 1 : 2) : builtin && nested == IE_IN_LAMBDA ? IE_SELF_NESTED : builtin || prot;
+   int in = nested, r = r0;
+   if (k == NK_LambdaNode)
+@@ -1870,7 +1907,7 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
+   else if (cblk >= 0 && nt_kind(nt, cblk) == NK_BlockNode) {
+     int scope = IE_IN_BLOCK;
+     if (ie_rself_iterator(c, cblk)) scope = direct ? IE_INLINE_ITERATOR : nested;
+-    else if ((nested == IE_DIRECT || nested == IE_IN_ITERATOR) && ie_rself_plain_block_call(c, n))
++    else if ((direct || nested == IE_IN_ITERATOR) && ie_rself_plain_block_call(c, n))
+       scope = IE_IN_ITERATOR;
+     r |= ie_rself_use(c, cblk, scope);
+   }
+@@ -1991,8 +2028,59 @@ static void ie_rself_ivars(Compiler *c, int n) {
+   ie_rself_ivar_call(c, n, 0);
+ }
+ 
+-/* In a block nested in such a literal, ivars and missing calls are the literal's
+-   self's, which the nested block's own self is not: they read and write it
++/* A read of the local that holds the literal's self. */
++static int ie_rself_holder_read(Compiler *c, int like, const char *holder) {
++  NodeTable *nt = (NodeTable *)c->nt;
++  int rd = nt_new_node(nt, "LocalVariableReadNode");
++  if (rd < 0) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
++  comp_grow_node_arrays(c);
++  c->nscope[rd] = c->nscope[like];
++  if (c->node_cbody) c->node_cbody[rd] = c->node_cbody[like];
++  nt_copy_loc(nt, rd, like);
++  nt_node_set_str(nt, rd, "name", holder);
++  nt_node_set_int(nt, rd, "depth", 0);
++  nt_node_set_int(nt, rd, "ie_rself_holder", 1);
++  return rd;
++}
++
++/* `m(..)` in a nested block, where a class of the program and a top-level def both have m, becomes
++   `holder.respond_to?(:m) ? holder.m(..) : m(..)`: an object with no method of its own reaches the def. */
++static void ie_rself_nested_ask(Compiler *c, int n, const char *holder) {
++  NodeTable *nt = (NodeTable *)c->nt;
++  int base = nt->count;
++  int own = nt_clone_subtree(nt, n), top = nt_clone_subtree(nt, n);
++  int ask = nt_new_node(nt, "CallNode"), args = nt_new_node(nt, "ArgumentsNode"), sym = nt_new_node(nt, "SymbolNode");
++  int st1 = nt_new_node(nt, "StatementsNode"), st2 = nt_new_node(nt, "StatementsNode"), els = nt_new_node(nt, "ElseNode");
++  if (own < 0 || top < 0 || ask < 0 || args < 0 || sym < 0 || st1 < 0 || st2 < 0 || els < 0) {
++    fprintf(stderr, "spinel: out of memory\n"); exit(1);
++  }
++  comp_stamp_scope_from(c, base, n);
++  if (c->node_cbody) for (int i = base; i < nt->count && i < c->node_cap; i++) c->node_cbody[i] = c->node_cbody[n];
++  const char *nm = nt_str(nt, own, "name");
++  nt_node_set_str(nt, sym, "value", nm);
++  comp_sym_intern(c, nm);
++  nt_node_set_arr(nt, args, "arguments", &sym, 1);
++  nt_node_set_str(nt, ask, "name", "respond_to?");
++  nt_node_set_ref(nt, ask, "receiver", ie_rself_holder_read(c, n, holder));
++  nt_node_set_ref(nt, ask, "arguments", args);
++  nt_node_set_ref(nt, ask, "block", -1);
++  nt_set_self_receiver(nt, own, ie_rself_holder_read(c, n, holder));
++  if (nt_vcall(nt, own)) nt_node_set_int(nt, own, "rself_vcall", 1);
++  nt_set_vcall(nt, own, 0);
++  nt_node_set_int(nt, top, "rself_maker", 1);
++  nt_node_set_arr(nt, st1, "body", &own, 1);
++  nt_node_set_arr(nt, st2, "body", &top, 1);
++  nt_node_set_ref(nt, els, "statements", st2);
++  nt_node_reset_keep_loc(nt, n, "IfNode");
++  nt_node_set_ref(nt, n, "predicate", ask);
++  nt_node_set_ref(nt, n, "statements", st1);
++  nt_node_set_ref(nt, n, "subsequent", els);
++  int made[6] = { ask, args, sym, st1, st2, els };
++  for (int i = 0; i < 6; i++) nt_copy_loc(nt, made[i], n);
++}
++
++/* In a block nested in such a literal, ivars, missing calls and calls of the object's
++   methods are the literal's self's, which the nested block's own self is not: they read and write it
+    through local `holder`, which the literal's body sets to its self first
+    (ie_rself_literal). A def, class or module inside starts a self of its
+    own. */
+@@ -2009,18 +2097,11 @@ static void ie_rself_nested_uses(Compiler *c, int n, int in_nested, const char *
+     int m = 0; const int *ids = nt_arr_at(nt, n, i, &m);
+     for (int j = 0; j < m; j++) { ie_rself_nested_uses(c, ids[j], in, holder); ids = nt_arr_at(nt, n, i, &m); }
+   }
+-  if (in_nested && k == NK_CallNode && nt_int(nt, n, "ie_nested_missing", 0) && nt_ref(nt, n, "receiver") < 0) {
+-    int rd = nt_new_node(nt, "LocalVariableReadNode");
+-    if (rd < 0) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+-    comp_grow_node_arrays(c);
+-    c->nscope[rd] = c->nscope[n];
+-    if (c->node_cbody) c->node_cbody[rd] = c->node_cbody[n];
+-    nt_copy_loc(nt, rd, n);
+-    nt_node_set_str(nt, rd, "name", holder);
+-    nt_node_set_int(nt, rd, "depth", 0);
+-    nt_node_set_int(nt, rd, "ie_rself_holder", 1);
+-    nt_set_self_receiver(nt, n, rd);
+-    nt_node_set_int(nt, n, "rself_vcall", 1);
++  if (in_nested && k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
++      (nt_int(nt, n, "ie_nested_missing", 0) || nt_int(nt, n, "ie_nested_call", 0))) {
++    if (nt_int(nt, n, "ie_nested_call", 0) == 2) { ie_rself_nested_ask(c, n, holder); return; }
++    nt_set_self_receiver(nt, n, ie_rself_holder_read(c, n, holder));
++    if (nt_vcall(nt, n) || nt_int(nt, n, "ie_nested_missing", 0)) nt_node_set_int(nt, n, "rself_vcall", 1);
+     nt_set_vcall(nt, n, 0);
+     return;
+   }
+diff --git a/src/analyze_infer.c b/src/analyze_infer.c
+index 5e5dae8539..77b883e9c4 100644
+--- a/src/analyze_infer.c
++++ b/src/analyze_infer.c
+@@ -6351,7 +6351,7 @@ static int infer_poly_user_dispatch(Compiler *c, int id, const NodeTable *nt,
+     if (live && !an_poly_class_live(c, k)) continue;
+     /* (of every class's: not a module nothing can place, whose method no
+        object answers) */
+-    if (every && an_module_unplaced(c, k)) continue;
++    if (every && an_module_unplaced(c, k)) { refused = 1; continue; }
+     /* the method the call plan binds on k, which the dispatch's arm
+        calls (cplan_cand_target): for a name with versions, a version or
+        rcls's entry, whose else arm's answer joins the union */
+@@ -6426,8 +6426,9 @@ static int infer_poly_user_dispatch(Compiler *c, int id, const NodeTable *nt,
+       r = found ? ty_unify(r, rt2) : rt2; found = 1;
+     }
+   }
+-  /* (where every method of the name refused the arguments, the call is
+-     still the dispatch's boxed slot, which its raising arms leave nil) */
++  /* (where every method of the name refused the arguments, or is a module's
++     nothing can place, the call is still the dispatch's boxed slot, which
++     its raising arms leave nil) */
+   if (!found && refused) { r = TY_POLY; found = 1; }
+   /* The dispatch also answers a receiver that is a Class through the class
+      methods of the name (the SP_TAG_CLASS arms), into the same result
+diff --git a/src/analyze_scope.c b/src/analyze_scope.c
+index ebcbcdc4f4..1406aa3278 100644
+--- a/src/analyze_scope.c
++++ b/src/analyze_scope.c
+@@ -9481,6 +9481,11 @@ void register_ffi_decls(Compiler *c) {
+         int sidx = c->n_ffi_structs++;
+         c->ffi_structs[sidx].mod     = sp_xstrdup(mname);
+         c->ffi_structs[sidx].name    = sp_xstrdup(sname);
++        const char *header = an == 3 ? ffi_arg_str(nt, args[2]) : NULL;
++        if (an > 2 && (!header || !*header || strstr(header, "..") || header[0] == '/' ||
++                       header[strspn(header, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")]))
++          ffi_decl_error(c, s, "ffi_struct expects a relative C header name as third argument");
++        c->ffi_structs[sidx].header = header ? sp_xstrdup(header) : NULL;
+         c->ffi_structs[sidx].fields  = fields;
+         c->ffi_structs[sidx].nfields = nf;
+         continue;
+diff --git a/src/builtin_names.c b/src/builtin_names.c
+index 149cb99d62..8e0bdc6458 100644
+--- a/src/builtin_names.c
++++ b/src/builtin_names.c
+@@ -3898,6 +3898,18 @@ const char *kernel_fn_too_few(const char *m, int argc) {
+     if (sp_streq(m, kernel_fn_counts[i].name)) return argc < kernel_fn_counts[i].min ? kernel_fn_counts[i].expected : NULL;
+   return NULL;
+ }
++/* ...or where argc is not a count it takes, too many as well: the last number of `expected` ("1..4", "1") is the
++   most, and none ("1+") no limit */
++const char *kernel_fn_miscounted(const char *m, int argc) {
++  const char *few = kernel_fn_too_few(m, argc);
++  if (few) return few;
++  for (size_t i = 0; m && i < sizeof kernel_fn_counts / sizeof kernel_fn_counts[0]; i++) {
++    if (!sp_streq(m, kernel_fn_counts[i].name)) continue;
++    const char *e = kernel_fn_counts[i].expected, *dots = strstr(e, "..");
++    return !strchr(e, '+') && argc > atoi(dots ? dots + 2 : e) ? e : NULL;
++  }
++  return NULL;
++}
+ /* The i-th name kernel_fn_too_few holds, NULL past the last */
+ const char *kernel_fn_counted_at(int i) {
+   return i >= 0 && (size_t)i < sizeof kernel_fn_counts / sizeof kernel_fn_counts[0] ? kernel_fn_counts[i].name : NULL;
+diff --git a/src/builtin_names.h b/src/builtin_names.h
+index 83c16f0963..ec6d218acc 100644
+--- a/src/builtin_names.h
++++ b/src/builtin_names.h
+@@ -790,6 +790,7 @@ static inline int kernel_private_method(const char *name) { return bn_has(name,
+ void kernel_fn_alias_add(const char *name);   /* the program aliases a Kernel function by name on every object */
+ int kernel_fn_alias_name(const char *name);   /* ...one of those names */
+ const char *kernel_fn_too_few(const char *m, int argc);   /* the count CRuby's ArgumentError says Kernel function m expects, where argc is too few */
++const char *kernel_fn_miscounted(const char *m, int argc);   /* the same, where argc is too few or too many */
+ const char *kernel_fn_counted_at(int i);   /* the i-th name kernel_fn_too_few holds, NULL past the last */
+ const char *kernel_private_method_at(int i);   /* ...the i-th of them, NULL past the last */
+ int is_object_method_name(const char *nm);   /* one of Object's public or private instance methods, Kernel's private ones too */
+diff --git a/src/codegen.c b/src/codegen.c
+index 0be4efe006..77b9bb9273 100644
+--- a/src/codegen.c
++++ b/src/codegen.c
+@@ -1315,7 +1315,7 @@ void emit_boxed_param_arg(Compiler *c, const LocalVar *p, Repr param, const char
+    emitters keep the raise, void the struct, and yield a typed zero -- dead
+    code, the raise fires first. Text-matched on the gate's own token, like
+    emit_str_expr's sp_raise_nomethod coerce (the node stays TY_UNKNOWN). */
+-static int coerce_const_raise(const char *txt, const char *zero, Buf *b, int node) {
++int coerce_const_raise(const char *txt, const char *zero, Buf *b, int node) {
+   /* (parentheses that end in one, `(f; zz)`, whose text leads with their
+      first statement: emit_paren_value notes them) */
+   if (node >= 0 && node == g_paren_raised_node) {
+@@ -31668,6 +31668,18 @@ static void emit_ffi_decls(Compiler *c, Buf *b) {
+        so the generated accessors use plain member access, not manual offsets.
+        Ahead of the externs, whose prototypes name a struct passed by value. */
+     for (int si = 0; si < cf->n_ffi_structs; si++) {
++      const FfiStruct *st = &cf->ffi_structs[si];
++      if (st->header) {
++        buf_printf(b, "#include <%s>\ntypedef %s sp_ffi_struct_%s_%s;\n",
++                   st->header, st->name, st->mod, st->name);
++        for (int f = 0; f < st->nfields; f++) {
++          const FfiField *field = &st->fields[f];
++          buf_printf(b, "_Static_assert(_Generic(((%s *)0)->%s, %s: 1, default: 0), "
++                        "\"ffi_struct %s.%s type mismatch\");\n",
++                     st->name, field->name, ffi_c_type(field->spec), st->name, field->name);
++        }
++        continue;
++      }
+       buf_puts(b, "typedef struct { ");
+       for (int f = 0; f < cf->ffi_structs[si].nfields; f++)
+         buf_printf(b, "%s %s; ", ffi_c_type(cf->ffi_structs[si].fields[f].spec),
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index 5cc9961919..648930c2c6 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -10548,6 +10548,11 @@ static int emit_poly_builtin_default_at(Compiler *c, int id, int recv, const cha
+   int object_mi = cplan_object_default(c, id, name);
+   if (is_ivar_reflection_name(name) && object_mi >= 0)
+     bt = (TyKind)c->scopes[object_mi].ret;
++  /* (so is a name no builtin has: the answer recorded for the arm was read before the method's own type settled, an
++     Integer where `def one(n) = n + 1` came to answer a box; a String answered as its handle is boxed as recorded) */
++  else if (object_mi >= 0 && !builtin_object_method_known(name) && !builtin_some_class_answers_ahead_of(name, "Object") &&
++           !ty_is_unknown_or_void((TyKind)c->scopes[object_mi].ret) && !repr_method_ret_is_handle(&c->scopes[object_mi]))
++    bt = (TyKind)c->scopes[object_mi].ret;
+   /* a writer's arm run for its effect (tr < 0), whose value is its
+      argument's temp: the synthesized writers take the argument as it is,
+      whatever the analysis recorded for an answer nothing reads */
+@@ -18792,7 +18797,7 @@ static int emit_poly_arity_guard(Compiler *c, int id, Buf *b) {
+ static int g_poly_native_node = -1;
+ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   const NodeTable *nt = c->nt;
+-  if (g_poly_native_node == id || g_argov.n >= MAX_ARG_OVERRIDE || c->n_native_methods == 0) return 0;
++  if (g_poly_native_node == id || c->n_native_methods == 0) return 0;
+   const char *name = nt_str(nt, id, "name");
+   int recv = nt_ref(nt, id, "receiver");
+   if (!name || recv < 0 || nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "block") >= 0 || nt_safe_nav(nt, id)) return 0;
+@@ -18802,7 +18807,7 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   if (rr.kind != RK_BOXED || rr.as_ty != TY_POLY) return 0;
+   int argc = 0;
+   const int *argv = nt_call_args(nt, id, &argc);
+-  if (argc > 6) return 0;
++  if (argc > 6 || g_argov.n + argc + 1 > MAX_ARG_OVERRIDE) return 0;
+   for (int i = 0; i < argc; i++) {
+     NodeKind ak = nt_kind(nt, argv[i]);
+     if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode) return 0;
+@@ -18828,6 +18833,18 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   }
+   if (!nk) return 0;
+   int tv = hoist_boxed_rooted(c, recv), tr = ++g_tmp;
++  /* (each arm renders the arguments, and the statements an argument hoists
++     would run once for each: one that does more than read is held here, with
++     those before it, for every arm to read) */
++  ViewMark args = view_mark();
++  int held = argc;
++  while (held > 0 && subtree_is_pure_read(c, argv[held - 1])) held--;
++  for (int i = 0; i < held; i++) {
++    TyKind at = repr_as_ty(c, argv[i]);
++    int boxed = at == TY_POLY || ty_is_nil_void_or_unknown(at) || (oint_kind(at) && repr_has_opt(c, argv[i]));
++    if (boxed) at = TY_POLY;
++    view_bind_typed_temp(c, argv[i], hold_operand_pre(c, argv[i], at, boxed, ++g_tmp, 1), at);
++  }
+   buf_puts(b, "({ ");
+   if (so) buf_puts(b, "sp_oint");
+   else if (ret == TY_POLY) buf_puts(b, "sp_RbVal");
+@@ -18855,7 +18872,7 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   int sv = g_poly_native_node; g_poly_native_node = id;
+   emit_call(c, id, b);
+   g_poly_native_node = sv;
+-  view_unbind(g_argov.n - 1);
++  view_unwind(args);
+   buf_printf(b, "; _t%d; })", tr);
+   return 1;
+ }
+diff --git a/src/codegen_call_operator.c b/src/codegen_call_operator.c
+index d71fa209e3..079605b2ab 100644
+--- a/src/codegen_call_operator.c
++++ b/src/codegen_call_operator.c
+@@ -2579,6 +2579,10 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
+         buf_puts(&pcall, ", "); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
+       }
+       if (ty_is_object(pres)) emit_unbox_text(c, pres, pcall.p ? pcall.p : "sp_box_nil()", b);
++      /* (a class's own operator answers any kind: a String for `column + value`) */
++      else if (ty_is_object(rt) && !ty_is_nil_void_or_unknown(pres) && repr_of(c, id).kind != RK_BOXED)
++        emit_unbox_repr(c, repr_rendered(c, pres, native_handle_wanted(c, id) || repr_native_call_handle(c, id)),
++                        pcall.p ? pcall.p : "sp_box_nil()", b);
+       /* The named divisions all answer boxed, while inference gives the call
+          whatever class the receiver's own arm promises -- an Integer for
+          `div` and for `remainder` on an Integer receiver, a pair for
+diff --git a/src/codegen_internal.h b/src/codegen_internal.h
+index 1992dd639f..b2e8eeb33f 100644
+--- a/src/codegen_internal.h
++++ b/src/codegen_internal.h
+@@ -3822,6 +3822,7 @@ int poly_name_cmethod_claimed(Compiler *c, const char *name);
+ int builtin_arity_admits(const char *cls, const char *name, int argc);
+ void warn_unrouted_call(Compiler *c, int id, const char *what);   /* codegen_util.c */
+ int emitted_nomethod_token(const char *txt); /* codegen.c */
++int coerce_const_raise(const char *txt, const char *zero, Buf *b, int node); /* codegen.c */
+ int emitted_no_method(const char *txt);      /* codegen.c */
+ int comp_has_anon_struct_class(Compiler *c);   /* codegen_call_method.c */
+ int order_operand_inert(Compiler *c, int call, int op, int is_recv);   /* codegen_stmt.c */
+diff --git a/src/codegen_stmt.c b/src/codegen_stmt.c
+index 4d2e220eed..59b7d5d2e7 100644
+--- a/src/codegen_stmt.c
++++ b/src/codegen_stmt.c
+@@ -25316,7 +25316,7 @@ TyKind hold_hash_store_key(Compiler *c, int key, TyKind rt, int temp, Buf *b) {
+     emit_gc_root_tmp(c, kt, temp, b);
+     buf_puts(b, " ");
+   }
+-  return kt;
++  return kt == TY_STRING ? TY_UNKNOWN : kt;   /* held as its bytes, not as a String to read them from */
+ }
+ 
+ void emit_held_hash_store_key(TyKind rt, TyKind held, int temp, Buf *b) {
+diff --git a/src/codegen_util.c b/src/codegen_util.c
+index 3561d73de4..709ef061b0 100644
+--- a/src/codegen_util.c
++++ b/src/codegen_util.c
+@@ -6702,6 +6702,16 @@ static void emit_hash_key_value(Compiler *c, int key, TyKind kt, Buf *b) {
+   /* Borrow the String's current bytes. The Hash owns any key it keeps. */
+   TyKind at = repr_as_ty(c, key);
+   if (kt == TY_STRING && ty_is_object(at) && comp_ary_is_str(c, ty_object_class(at))) emit_str_expr(c, key, b);
++  else if (at == TY_UNKNOWN) {
++    /* a call no method answers has no type of its own, and its raise is an sp_RbVal in C:
++       kept for the raise, the key's own miss value after it */
++    Buf raw; memset(&raw, 0, sizeof raw);
++    emit_expr(c, key, &raw);
++    const char *text = raw.p ? raw.p : "";
++    const char *miss = kt == TY_STRING ? "(const char *)0" : kt == TY_SYMBOL ? "(sp_sym)-1" : "0";
++    if (!coerce_const_raise(text, miss, b, key)) buf_puts(b, text);
++    free(raw.p);
++  }
+   else emit_expr(c, key, b);
+ }
+ /* 1 when `kwh` is a keyword list made only of `**` spreads (`m(**a, **b)`).
+diff --git a/src/compiler.h b/src/compiler.h
+index 4589bd6689..2d396c9a5a 100644
+--- a/src/compiler.h
++++ b/src/compiler.h
+@@ -1419,7 +1419,7 @@ typedef struct { char *mod; char *name; char **arg_specs; int nargs; char *ret_s
+                                        own calls, so it does not refuse an offload declared outside the packages */
+ } FfiCallback;
+ typedef struct { char *name; char *spec; } FfiField;                 /* one ffi_struct member */
+-typedef struct { char *mod; char *name; FfiField *fields; int nfields; } FfiStruct; /* ffi_struct */
++typedef struct { char *mod; char *name; FfiField *fields; int nfields; char *header; } FfiStruct; /* ffi_struct */
+ /* ffi_struct method dispatch (see ffi_struct_method, declared below Compiler). */
+ enum { FFI_SM_NONE = 0, FFI_SM_NEW, FFI_SM_GET, FFI_SM_SET };
+ typedef struct { char *mod; char *names; } FfiLib;   /* names: ;-separated lib names, or "" */
+diff --git a/src/main.c b/src/main.c
+index 4893530e80..021ffef0f9 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -373,9 +373,45 @@ static int refuse_log_overwrite(const char *path) {
+    caller to run the single-unit command, whose diagnostics name the .rb. */
+ /* the generated unit's size from which a build splits unasked */
+ #define SPLIT_AUTO_BYTES (4L << 20)
++/* what cc is allowed for when it compiles a part of about that size: gcc -O2
++   took under 700 MB for one, and grows with the part */
++#define SPLIT_PART_MEMORY (768LL << 20)
++
++/* The machine's memory in bytes, or a container's limit where that is less;
++   0 when neither can be read. */
++static long long sp_driver_memory(void) {
++  long long bytes = 0;
++#if defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
++  long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
++  if (pages > 0 && size > 0) bytes = (long long)pages * size;
++#endif
++#if defined(__linux__)
++  FILE *f = fopen("/sys/fs/cgroup/memory.max", "r");
++  if (f) {
++    long long limit = 0;   /* ("max" where there is none, which reads nothing) */
++    if (fscanf(f, "%lld", &limit) == 1 && limit > 0 && (!bytes || limit < bytes)) bytes = limit;
++    fclose(f);
++  }
++#endif
++  return bytes;
++}
++
++/* How many compiles an unasked split runs at once: one a core, as far as
++   three quarters of the memory go. Eight of gcc on a 100 MB program used to
++   run a machine of 8 GB out of memory, and the single unit tried next needs
++   more than they did. */
++static int split_auto_jobs(void) {
++  long nc = sysconf(_SC_NPROCESSORS_ONLN);
++  int jobs = nc > 16 ? 16 : nc > 1 ? (int)nc : 1;
++  long long fit = sp_driver_memory() / 4 * 3 / SPLIT_PART_MEMORY;
++  /* (at least two, so that the unit is still cut in parts) */
++  if (fit > 0 && fit < jobs) jobs = fit > 2 ? (int)fit : 2;
++  return jobs;
++}
+ 
+ /* --split-parts=M: the parts the split cuts, apart from the compiles that
+-   run at once (--jobs); 0 or below --jobs is --jobs. More parts than slots
++   run at once (--jobs); 0 or below --jobs is --jobs, except in a split
++   nobody asked for, whose parts stay near SPLIT_AUTO_BYTES. More parts than slots
+    go through the slots as a queue, the biggest first, so the slowest part
+    does not run alone at the end of the build (#10325). */
+ static int g_split_parts = 0;
+@@ -602,9 +638,11 @@ static void usage(void) {
+     "  --cc=CMD    C compiler (default: cc)\n"
+     "  --jobs=N    compile the generated C as N units in parallel\n"
+     "              (default: split only a unit of 4 MB or more, and no wasm32-wasi\n"
+-    "              module; --jobs=1 never)\n"
++    "              module, as many at once as cores and memory allow; --jobs=1\n"
++    "              never)\n"
+     "  --split-parts=M  With a split: cut M parts and compile them N at a time,\n"
+-    "              the biggest first (default: M = N)\n"
++    "              the biggest first (default: M = N; parts of about 4 MB when\n"
++    "              --jobs is not given)\n"
+     "  --incremental  Development build: compile the C in units, reuse the cached\n"
+     "              objects of units whose text did not change (not with -S, --emit-*)\n"
+     "  --unit-bytes=N[K|M]  With --incremental: the target size of one unit\n"
+@@ -1120,8 +1158,8 @@ static int cc_native_build(const char *cmd, const char *pch_cmd, size_t src_at,
+     struct stat cst;
+     cc_jobs = 1;
+     if (!target_wasi && stat(c_path, &cst) == 0 && cst.st_size >= SPLIT_AUTO_BYTES) {
+-      long nc = sysconf(_SC_NPROCESSORS_ONLN);
+-      cc_jobs = nc > 16 ? 16 : nc > 1 ? (int)nc : 1;
++      cc_jobs = split_auto_jobs();
++      if (!g_split_parts) g_split_parts = (int)(cst.st_size / SPLIT_AUTO_BYTES);
+     }
+   }
+   if (cc_jobs > 1)
+diff --git a/test/boxed_io_buffer_argument_once.rb b/test/boxed_io_buffer_argument_once.rb
+new file mode 100644
+index 0000000000..628725976e
+--- /dev/null
++++ b/test/boxed_io_buffer_argument_once.rb
+@@ -0,0 +1,39 @@
++# spinel: gc-stress
++# An operator or slice on a value that may be an IO::Buffer runs its argument once.
++class Trace
++  attr_reader :log
++  def initialize = @log = []
++  def list(x)
++    @log << x
++    [x, x + 1]
++  end
++  def at(x)
++    @log << x
++    x
++  end
++end
++
++def pass(list) = list.map { |v| v }
++def pick(n) = [[1, 2], 6, "hello", IO::Buffer.for("\xaa\x55\x0f\xf0")][n]
++
++t = Trace.new
++p pick(0) | pass(t.list(2))
++p pick(0) & pass(t.list(1))
++p pick(1) ^ t.at(3)
++p t.log
++
++t = Trace.new
++p pick(0).slice(t.at(0), t.at(1))
++p pick(2).slice(t.at(1), t.at(3))
++p pick(3).slice(t.at(1), t.at(2)).size
++p t.log
++
++# left to right: a plain read before an argument that writes it
++i = 0
++p pick(2).slice(i, (i += 2))
++p i
++
++# the rows the first call takes are gone for a second
++rows = [3, 4]
++take = ->(from) { from.shift(from.size) }
++p pick(0) | pass(take.call(rows))
+diff --git a/test/boxed_io_buffer_argument_once.rb.expected b/test/boxed_io_buffer_argument_once.rb.expected
+new file mode 100644
+index 0000000000..73de5cba6a
+--- /dev/null
++++ b/test/boxed_io_buffer_argument_once.rb.expected
+@@ -0,0 +1,11 @@
++[1, 2, 3]
++[1, 2]
++5
++[2, 1, 3]
++[1]
++"ell"
++2
++[0, 1, 1, 3, 1, 2]
++"he"
++2
++[1, 2, 3, 4]
+diff --git a/test/collect/refusals.expected b/test/collect/refusals.expected
+index f945842f45..8cfc1e8a7d 100644
+--- a/test/collect/refusals.expected
++++ b/test/collect/refusals.expected
+@@ -3148,6 +3148,12 @@ spinel: test/reject/ffi_ptr_ruby_object.rb:11: unsupported ffi pointer argument
+ spinel: 1 refusal, nothing written
+ == test/reject/ffi_source_undeclared_call.rb [default] rc=0
+ == test/reject/ffi_source_undeclared_call.rb [promote] rc=0
++== test/reject/ffi_struct_header_path.rb [default] rc=1
++spinel: test/reject/ffi_struct_header_path.rb:2: ffi_struct expects a relative C header name as third argument
++== test/reject/ffi_struct_header_path.rb [promote] rc=1
++spinel: test/reject/ffi_struct_header_path.rb:2: ffi_struct expects a relative C header name as third argument
++== test/reject/ffi_struct_header_type.rb [default] rc=0
++== test/reject/ffi_struct_header_type.rb [promote] rc=0
+ == test/reject/fiber_prepended_initialize_early_return.rb [default] rc=1
+ spinel: test/reject/fiber_prepended_initialize_early_return.rb:14: a builtin class's `new` does not run the initialize the program defines on it (a reopening's or a prepended module's): CRuby calls it, the builtin construction does not
+ spinel: 1 refusal, nothing written
+diff --git a/test/ffi_struct_header.rb b/test/ffi_struct_header.rb
+new file mode 100644
+index 0000000000..6acc8a9423
+--- /dev/null
++++ b/test/ffi_struct_header.rb
+@@ -0,0 +1,11 @@
++# spinel: not-cruby -- native FFI members use the platform header.
++module Native
++  ffi_struct :div_t, [[:rem, :int]], "stdlib.h"
++  ffi_func :free, [:ptr], :void
++  ffi_source "int check_div(void *p) { return ((div_t *)p)->rem; }"
++  ffi_func :check_div, [:ptr], :int
++end
++p = Native.div_t_new
++Native.div_t_set_rem(p, 17)
++puts Native.check_div(p)
++Native.free(p)
+diff --git a/test/ffi_struct_header.rb.expected b/test/ffi_struct_header.rb.expected
+new file mode 100644
+index 0000000000..98d9bcb75a
+--- /dev/null
++++ b/test/ffi_struct_header.rb.expected
+@@ -0,0 +1 @@
++17
+diff --git a/test/hash_key_no_method.rb b/test/hash_key_no_method.rb
+new file mode 100644
+index 0000000000..0c19c700ef
+--- /dev/null
++++ b/test/hash_key_no_method.rb
+@@ -0,0 +1,49 @@
++# A Hash key that is a call no method answers: the lookup raises NoMethodError,
++# as CRuby's does, whatever class of key the Hash holds.
++def try
++  yield
++  puts "no error"
++rescue NoMethodError => e
++  puts e.message
++end
++
++n = 5
++counts = {1 => 2}
++try { counts[n.fileno] = 3 }
++try { counts.delete(n.fileno) }
++try { puts counts[n.fileno] }
++try { puts counts.key?(n.fileno) }
++try { puts counts.fetch(n.fileno, 0) }
++try { counts[n.fileno] += 1 }
++
++names = {1 => "a"}
++try { names[n.fileno] = "b" }
++try { names.delete(n.fileno) }
++try { puts names[n.fileno] }
++
++ages = {"ann" => 3}
++try { ages[n.fileno] = 1 }
++try { ages.delete(n.fileno) }
++try { puts ages[n.fileno] }
++try { puts ages.key?(n.fileno) }
++
++flags = {on: 1}
++try { flags[n.fileno] = 1 }
++try { flags.delete(n.fileno) }
++try { puts flags[n.fileno] }
++p counts, names, ages, flags
++
++# One that nothing calls still has to compile
++class Listener
++  def initialize = @ios = {}
++
++  def listen(server)
++    @server = server
++    @ios[server.fileno] = server
++  end
++
++  def unlisten
++    @ios.delete(@server.fileno) if @server
++  end
++end
++p Listener.new.unlisten
+diff --git a/test/hash_key_no_method.rb.expected b/test/hash_key_no_method.rb.expected
+new file mode 100644
+index 0000000000..c80c65a3b7
+--- /dev/null
++++ b/test/hash_key_no_method.rb.expected
+@@ -0,0 +1,21 @@
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++undefined method 'fileno' for an instance of Integer
++{1 => 2}
++{1 => "a"}
++{"ann" => 3}
++{on: 1}
++nil
+diff --git a/test/instance_exec_untraced_nested_block_method_call.rb b/test/instance_exec_untraced_nested_block_method_call.rb
+new file mode 100644
+index 0000000000..99d79299c1
+--- /dev/null
++++ b/test/instance_exec_untraced_nested_block_method_call.rb
+@@ -0,0 +1,56 @@
++# A method of the object an untraced instance_exec binds, called in an iterator's block: the
++# object's class has a method_missing, which might take the iterator's name.
++NUMBERS = [1, 2]
++class Example
++  def initialize(name) = @name = name
++  def expect(value = nil, &block) = "#{@name}: #{block ? block.call : value}"
++  def list = "own list"
++  def whose = "own #{self.class}"
++  def total_of(*values) = "#{@name} total #{values.sum}"
++  def title = "title of #{@name}"
++  def method_missing(name, *args) = name == :total ? 40 : super
++  def respond_to_missing?(name, all = false) = name == :total || super
++
++  private
++
++  def hidden(value) = "hidden #{value} of #{@name}"
++end
++class Plain
++  def expect(value = nil, &block) = "plain #{block ? block.call : value}"
++end
++def list = "top-level list"
++def total_of(*values) = "top-level total #{values.sum}"
++def whose = "top-level #{self.class}"
++def hidden(value) = "top-level hidden #{value}"
++EXAMPLES = []
++def it(&block) = EXAMPLES << block
++
++it { NUMBERS.map { |n| expect(n) } }
++it { local = NUMBERS; local.map { |n| expect(n) } }
++it { NUMBERS.length.times.map { |n| expect(n) } }
++it { NUMBERS.map { |n| NUMBERS.map { |m| expect(n * m) } } }
++it { NUMBERS.map { |n| expect { n + 1 } } }
++it { [3, 4].map { |n| NUMBERS.map { |m| expect(n * m) } } }
++it { [3, 4].map { |n| NUMBERS.map { |m| [@name, total, expect(n * m)] } } }
++it { NUMBERS.map { |n| "#{title} #{n}" } }
++it { hidden(1) }
++it { NUMBERS.map { |n| expect(total + n) } }
++it { NUMBERS.map { |n| "#{@name} #{expect(n)}" } }
++it { NUMBERS.map { |n| send(:expect, n) } }
++it { NUMBERS.map { respond_to?(:expect) } }
++# a top-level def has the name too: an object without a method of its own reaches it
++it { list }
++it { total_of(1, 2) }
++it { whose }
++it { NUMBERS.map { whose } }
++it { NUMBERS.map { |n| "#{list} #{n}" } }
++it { NUMBERS.map { |n| total_of(n, total_of(n).length) } }
++
++EXAMPLES.each { |block| p Example.new("a").instance_exec(&block) }
++(EXAMPLES.first(5) + EXAMPLES.last(6)).each { |block| p Plain.new.instance_exec(&block) }
++EXAMPLES.last(6).each { |block| p block.call }
++begin
++  EXAMPLES[0].call
++rescue NoMethodError => e
++  puts e.message
++end
+diff --git a/test/instance_exec_untraced_nested_block_method_call.rb.expected b/test/instance_exec_untraced_nested_block_method_call.rb.expected
+new file mode 100644
+index 0000000000..935fcb3e90
+--- /dev/null
++++ b/test/instance_exec_untraced_nested_block_method_call.rb.expected
+@@ -0,0 +1,37 @@
++["a: 1", "a: 2"]
++["a: 1", "a: 2"]
++["a: 0", "a: 1"]
++[["a: 1", "a: 2"], ["a: 2", "a: 4"]]
++["a: 2", "a: 3"]
++[["a: 3", "a: 6"], ["a: 4", "a: 8"]]
++[[["a", 40, "a: 3"], ["a", 40, "a: 6"]], [["a", 40, "a: 4"], ["a", 40, "a: 8"]]]
++["title of a 1", "title of a 2"]
++"hidden 1 of a"
++["a: 41", "a: 42"]
++["a a: 1", "a a: 2"]
++["a: 1", "a: 2"]
++[true, true]
++"own list"
++"a total 3"
++"own Example"
++["own Example", "own Example"]
++["own list 1", "own list 2"]
++["a total 10", "a total 11"]
++["plain 1", "plain 2"]
++["plain 1", "plain 2"]
++["plain 0", "plain 1"]
++[["plain 1", "plain 2"], ["plain 2", "plain 4"]]
++["plain 2", "plain 3"]
++"top-level list"
++"top-level total 3"
++"top-level Plain"
++["top-level Plain", "top-level Plain"]
++["top-level list 1", "top-level list 2"]
++["top-level total 18", "top-level total 19"]
++"top-level list"
++"top-level total 3"
++"top-level Object"
++["top-level Object", "top-level Object"]
++["top-level list 1", "top-level list 2"]
++["top-level total 18", "top-level total 19"]
++undefined method 'expect' for main
+diff --git a/test/instance_exec_untraced_top_def_behind_instance_method.rb b/test/instance_exec_untraced_top_def_behind_instance_method.rb
+new file mode 100644
+index 0000000000..2c240f3456
+--- /dev/null
++++ b/test/instance_exec_untraced_top_def_behind_instance_method.rb
+@@ -0,0 +1,55 @@
++# A bare call in a block that instance_exec runs later reaches a top-level def
++# from an object without the method, where another class keeps the method
++# private or protected, or the call holds a block.
++class Ex
++  def method_missing(name, *args) = super
++  def respond_to_missing?(name, all = false) = super
++  def each_item(&block) = [1].map(&block)
++  def nest(label, &block) = "own #{label} #{block.call}"
++
++  def add(other) = other.guarded(1)
++
++  private
++
++  def secret = "own"
++  def pair(a, b: 0) = [:own, a, b]
++
++  protected
++
++  def guarded(n) = n + 1
++end
++
++class Plain; end
++
++def secret = "top"
++def pair(a, b: 0) = [:top, a, b]
++def guarded(n) = n * 100
++def each_item(&block) = [2, 3].map(&block)
++def nest(label, &block) = "top #{label} #{block.call}"
++
++BLOCKS = []
++def it(&block) = BLOCKS << block
++
++it { secret }
++it { [1].map { secret } }
++it { [1].map { pair(4, b: 5) } }
++it { [1].map { |n| guarded(n) } }
++it { each_item { |n| n + 1 } }
++it { [1].map { |m| each_item { |n| n + m } } }
++it do
++  seen = 0
++  each_item do |n|
++    next 0 if n == 2
++    seen += n
++  end
++  seen
++end
++it { nest("a") { 1 } }
++it { [7].map { |n| nest("in") { n } } }
++
++[Ex, Plain].each do |k|
++  BLOCKS.each { |b| p k.new.instance_exec(&b) }
++end
++p secret, pair(1), guarded(2), each_item { |n| n }, nest("main") { 1 }
++p Ex.new.add(Ex.new)
++BLOCKS.each { |b| p b.call }
+diff --git a/test/instance_exec_untraced_top_def_behind_instance_method.rb.expected b/test/instance_exec_untraced_top_def_behind_instance_method.rb.expected
+new file mode 100644
+index 0000000000..ed9bbe2b61
+--- /dev/null
++++ b/test/instance_exec_untraced_top_def_behind_instance_method.rb.expected
+@@ -0,0 +1,33 @@
++"own"
++["own"]
++[[:own, 4, 5]]
++[2]
++[2]
++[[2]]
++1
++"own a 1"
++["own in 7"]
++"top"
++["top"]
++[[:top, 4, 5]]
++[100]
++[3, 4]
++[[3, 4]]
++3
++"top a 1"
++["top in 7"]
++"top"
++[:top, 1, 0]
++200
++[2, 3]
++"top main 1"
++2
++"top"
++["top"]
++[[:top, 4, 5]]
++[100]
++[3, 4]
++[[3, 4]]
++3
++"top a 1"
++["top in 7"]
+diff --git a/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb b/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb
+new file mode 100644
+index 0000000000..82c02edb39
+--- /dev/null
++++ b/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb
+@@ -0,0 +1,26 @@
++# A call named as a Kernel function, with more arguments than it takes, on a
++# receiver nothing is known of (a dataset's `select` of six columns): Kernel
++# itself may be the receiver, whose call raises ArgumentError. It was refused.
++class Table
++  def select(*cols) = cols
++end
++KEEP = []
++def keep(&b) = KEEP << b
++keep { |x| p x.select(1, 2, 3, 4, 5, 6) }
++KEEP[0].call(Table.new)
++begin
++  KEEP[0].call(Kernel)
++rescue ArgumentError => e
++  puts e.message
++end
++class Loader
++  def load(a, b, c) = [a, b, c]
++  def Integer(a, b, c) = a + b + c
++end
++keep { |x| p x.load(1, 2, 3), x.Integer(1, 2, 3) }
++KEEP[1].call(Loader.new)
++begin
++  KEEP[1].call(Kernel)
++rescue ArgumentError => e
++  puts e.message
++end
+diff --git a/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb.expected b/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb.expected
+new file mode 100644
+index 0000000000..8cbbb53308
+--- /dev/null
++++ b/test/kernel_name_call_with_too_many_args_on_unknown_receiver.rb.expected
+@@ -0,0 +1,5 @@
++[1, 2, 3, 4, 5, 6]
++wrong number of arguments (given 6, expected 1..4)
++[1, 2, 3]
++6
++wrong number of arguments (given 3, expected 1..2)
+diff --git a/test/module_own_allocate_no_instance.rb b/test/module_own_allocate_no_instance.rb
+new file mode 100644
+index 0000000000..59a183d8b7
+--- /dev/null
++++ b/test/module_own_allocate_no_instance.rb
+@@ -0,0 +1,55 @@
++# A module's own `allocate` is an ordinary method: calling it makes no object
++# of the module, so an ivar write whose self is known only at run time has no
++# such class among those it may reach.
++module Ledger
++  module_function
++
++  def allocate(minutes, grants) = grants.map { |g| [g, minutes / grants.size] }
++end
++
++class Counter
++  attr_reader :depth
++
++  def initialize = @depth = 0
++
++  def walk(items)
++    items.each do |item|
++      @depth = item
++    end
++    @depth
++  end
++end
++
++class Handlers
++  def initialize = @kept = []
++  def each(&block) = @kept << block
++  def run(*args) = @kept.each { |b| context(b, args) }
++  def context(block, args) = args[0].instance_exec(*args, &block)
++end
++
++p Ledger.allocate(60, [1, 2])
++p Counter.new.walk([3, 4])
++h = Handlers.new
++h.each { |x| puts x }
++h.run([1, "a"][ARGV.size])
++h.run("b")
++
++# Class#allocate still makes one, called on the class or through the class's
++# own allocate.
++class Blank
++  attr_accessor :size
++
++  def initialize = raise("not run")
++  def grow(items) = items.each { |item| @size = item }
++end
++
++class Pooled
++  attr_reader :size
++
++  def self.allocate = super.tap { |made| made.prepare }
++  def prepare = @size = 9
++end
++
++blank = Blank.allocate
++blank.grow([5, 6])
++p blank.size, Pooled.allocate.size
+diff --git a/test/module_own_allocate_no_instance.rb.expected b/test/module_own_allocate_no_instance.rb.expected
+new file mode 100644
+index 0000000000..d56f9746e8
+--- /dev/null
++++ b/test/module_own_allocate_no_instance.rb.expected
+@@ -0,0 +1,6 @@
++[[1, 30], [2, 30]]
++4
++1
++b
++6
++9
+diff --git a/test/object_operator_boxed_argument.rb b/test/object_operator_boxed_argument.rb
+new file mode 100644
+index 0000000000..019bde495d
+--- /dev/null
++++ b/test/object_operator_boxed_argument.rb
+@@ -0,0 +1,37 @@
++# A class's own arithmetic and bitwise operators that answer a String, an
++# Array, a number or another builtin, given a value of unknown type: the
++# answer is unboxed to the type the call has.
++class Sql
++  def initialize(sql) = @sql = sql
++  def +(value) = "#{@sql} + #{value.inspect}"
++  def -(value) = [@sql, value.to_s]
++  def *(value) = value.to_s.size
++  def /(value) = value.to_s.size / 2.0
++  def %(value) = value.to_s.to_sym
++  def &(value) = value.nil?
++  def |(value) = { @sql => value.to_s }
++  def ^(value) = (1..value.to_s.size)
++  def **(value) = +"#{@sql} ** #{value}"
++end
++
++def pick(n) = ["b", nil, 3, 1.5][n]
++def plus(value) = Sql.new("a") + value
++def minus(value) = Sql.new("a") - value
++def times(value) = Sql.new("a") * value
++def over(value) = Sql.new("a") / value
++def rem(value) = Sql.new("a") % value
++def both(value) = Sql.new("a") & value
++def either(value) = Sql.new("a") | value
++def xor(value) = Sql.new("a") ^ value
++def power(value) = Sql.new("a")**value
++
++4.times do |n|
++  v = pick(n)
++  puts plus(v), plus(v).upcase
++  p minus(v), times(v) + 1, over(v) * 2, rem(v), both(v), either(v), xor(v)
++  p power(v) << "!"
++end
++text = Sql.new("a") + pick(0)
++text += "c"
++puts text
++p 1 + 2, pick(2) + 5, pick(0) + "c"
+diff --git a/test/object_operator_boxed_argument.rb.expected b/test/object_operator_boxed_argument.rb.expected
+new file mode 100644
+index 0000000000..0f82deb2f3
+--- /dev/null
++++ b/test/object_operator_boxed_argument.rb.expected
+@@ -0,0 +1,44 @@
++a + "b"
++A + "B"
++["a", "b"]
++2
++1.0
++:b
++false
++{"a" => "b"}
++1..1
++"a ** b!"
++a + nil
++A + NIL
++["a", ""]
++1
++0.0
++:""
++true
++{"a" => ""}
++1..0
++"a ** !"
++a + 3
++A + 3
++["a", "3"]
++2
++1.0
++:"3"
++false
++{"a" => "3"}
++1..1
++"a ** 3!"
++a + 1.5
++A + 1.5
++["a", "1.5"]
++4
++3.0
++:"1.5"
++false
++{"a" => "1.5"}
++1..3
++"a ** 1.5!"
++a + "b"c
++3
++8
++"bc"
+diff --git a/test/regexp_lookbehind_character_width.rb b/test/regexp_lookbehind_character_width.rb
+new file mode 100644
+index 0000000000..b4c1461d34
+--- /dev/null
++++ b/test/regexp_lookbehind_character_width.rb
+@@ -0,0 +1,32 @@
++# A look-behind steps back by characters, so branches of one character are one
++# width whatever bytes they take. Where the alternation was not the whole body,
++# or stood in a capture, branches of the same length in characters and another
++# in bytes were refused: "invalid pattern in look-behind".
++def show(src, *texts)
++  r = Regexp.new(src)
++  puts "#{src} #{texts.map { |t| t =~ r }.inspect}"
++rescue RegexpError
++  puts "#{src} refused"
++end
++
++texts = ["раг", "*аг", "р*г", "**г", "xаг", "г", "аг"]
++show('(?<!(?:р|\*)а)г', *texts)
++show('(?<!(?:р|\*)(?:а|\*))г', *texts)
++show('(?<=(?:р|\*)(?:а|\*))г', *texts)
++show('(?<=(р|\*))г', *texts)
++show('(?<!(?:р|(?:x|\*))а)г', *texts)
++show('(?<=(?:日|é|a)b)c', "日bc", "ébc", "abc", "xbc", "bc")
++show('(?<!р|\*)г', *texts)
++
++# Branches of different lengths in characters still have no one width.
++show('(?<=(?:р|ab)c)d', "рcd")
++
++# A binary subject is stepped back by bytes.
++p "xabc".b =~ /(?<=(?:р|a)b)c/
++p "xbbc".b =~ /(?<=(?:р|a)b)c/
++p "ab".b =~ /(?<=(?:р|a))b/
++begin
++  p Regexp.new("(?<=(?:\xD1\x80|a)b)c".b, Regexp::NOENCODING)
++rescue RegexpError
++  puts "refused as bytes"
++end
+diff --git a/test/regexp_lookbehind_character_width.rb.expected b/test/regexp_lookbehind_character_width.rb.expected
+new file mode 100644
+index 0000000000..341742d80d
+--- /dev/null
++++ b/test/regexp_lookbehind_character_width.rb.expected
+@@ -0,0 +1,12 @@
++(?<!(?:р|\*)а)г [nil, nil, 2, 2, 2, 0, 1]
++(?<!(?:р|\*)(?:а|\*))г [nil, nil, nil, nil, 2, 0, 1]
++(?<=(?:р|\*)(?:а|\*))г [2, 2, 2, 2, nil, nil, nil]
++(?<=(р|\*))г [nil, nil, 2, 2, nil, nil, nil]
++(?<!(?:р|(?:x|\*))а)г [nil, nil, 2, 2, nil, 0, 1]
++(?<=(?:日|é|a)b)c [2, 2, 2, nil, nil]
++(?<!р|\*)г [2, 2, nil, nil, 2, 0, 1]
++(?<=(?:р|ab)c)d refused
++3
++nil
++1
++refused as bytes
+diff --git a/test/reject/ffi_struct_header_path.rb b/test/reject/ffi_struct_header_path.rb
+new file mode 100644
+index 0000000000..833a53cd17
+--- /dev/null
++++ b/test/reject/ffi_struct_header_path.rb
+@@ -0,0 +1,3 @@
++module Native
++  ffi_struct :div_t, [[:rem, :int]], "../stdlib.h"
++end
+diff --git a/test/reject/ffi_struct_header_type.rb b/test/reject/ffi_struct_header_type.rb
+new file mode 100644
+index 0000000000..2b61e109a6
+--- /dev/null
++++ b/test/reject/ffi_struct_header_type.rb
+@@ -0,0 +1,4 @@
++# div_t.rem is an int. Even an unused selected field must match the header.
++module Native
++  ffi_struct :div_t, [[:rem, :double]], "stdlib.h"
++end
+diff --git a/test/thread_kill_during_broadcast.rb b/test/thread_kill_during_broadcast.rb
+new file mode 100644
+index 0000000000..ad6d30b66a
+--- /dev/null
++++ b/test/thread_kill_during_broadcast.rb
+@@ -0,0 +1,43 @@
++# A thread killed or raised in as a ConditionVariable#broadcast wakes it. The
++# broadcast takes its waiters off the list and then wakes them; a #kill in
++# between woke the thread a second time, and it was run while it was parked on
++# the Mutex, which broke that list: other waiters slept for good.
++class Stop < StandardError; end
++
++def round(way)
++  mutex = Mutex.new
++  ready = ConditionVariable.new
++  done = false
++  waiting = 0
++  threads = 6.times.map do
++    Thread.new do
++      begin
++        mutex.synchronize do
++          waiting += 1
++          ready.wait(mutex) until done
++        end
++      rescue Stop
++        nil
++      end
++    end
++  end
++  Thread.pass until mutex.synchronize { waiting == 6 }
++  other = Thread.new do
++    [1, 3].each { |i| way == :kill ? threads[i].kill : threads[i].raise(Stop) }
++  end
++  mutex.synchronize do
++    done = true
++    ready.broadcast
++  end
++  other.join
++  threads.count { |t| t.join(20).nil? }
++end
++
++[:kill, :raise].each do |way|
++  stuck = 0
++  2000.times do
++    stuck = round(way)
++    break if stuck > 0
++  end
++  puts "#{way}: #{stuck} asleep"
++end
+diff --git a/test/thread_kill_during_broadcast.rb.expected b/test/thread_kill_during_broadcast.rb.expected
+new file mode 100644
+index 0000000000..f0eef5b1b8
+--- /dev/null
++++ b/test/thread_kill_during_broadcast.rb.expected
+@@ -0,0 +1,2 @@
++kill: 0 asleep
++raise: 0 asleep
+diff --git a/test/thread_tables_not_resident.rb b/test/thread_tables_not_resident.rb
+new file mode 100644
+index 0000000000..2e3ef50d24
+--- /dev/null
++++ b/test/thread_tables_not_resident.rb
+@@ -0,0 +1,15 @@
++# An idle system thread keeps only the memory it uses: its root and handler
++# stacks, 1.1 MB, stay out of the resident set until something is pushed there.
++# Counted where Linux reports it; elsewhere there is nothing to read.
++status = File.exist?("/proc/self/status")
++threads = 8.times.map { Thread.new { sleep 0.3 } }
++sleep 0.1
++within = true
++if status
++  lines = File.read("/proc/self/status").lines
++  anon = lines.find { |line| line.start_with?("RssAnon:") }
++  count = lines.find { |line| line.start_with?("Threads:") }
++  within = anon.split[1].to_i < 4096 + count.split[1].to_i * 640 if anon && count
++end
++threads.each(&:join)
++puts within ? "ok" : "too much memory for idle threads"
+diff --git a/test/thread_tables_not_resident.rb.expected b/test/thread_tables_not_resident.rb.expected
+new file mode 100644
+index 0000000000..9766475a41
+--- /dev/null
++++ b/test/thread_tables_not_resident.rb.expected
+@@ -0,0 +1 @@
++ok
+diff --git a/test/toplevel_include_bare_name_method_missing.rb b/test/toplevel_include_bare_name_method_missing.rb
+new file mode 100644
+index 0000000000..7d5ff8a7ca
+--- /dev/null
++++ b/test/toplevel_include_bare_name_method_missing.rb
+@@ -0,0 +1,36 @@
++# A top-level include that runs after other code, in a program with a
++# method_missing: a bare name in a block run by instance_exec is the
++# module's method, not a name for the hook.
++class Ex
++  def initialize(&b) = @b = b
++  def go = instance_exec(&@b)
++  def method_missing(name, *args) = name == :lobby ? "L" : super
++  def respond_to_missing?(name, all = false) = name == :lobby || super
++  def own = greet_all
++end
++
++puts "start"
++
++module Inner
++  def greet_inner = "inner"
++end
++
++module Greeting
++  include Inner
++  def greet(name) = "hello #{name}"
++  def greet_all = greet("all")
++  def greet_lobby = greet(lobby)
++end
++include Greeting
++
++puts Ex.new { greet("x") }.go
++puts Ex.new { greet_all }.go
++puts Ex.new { greet_lobby }.go
++puts Ex.new { greet_inner }.go
++puts Ex.new { lobby }.go
++puts Ex.new { 1 }.own
++begin
++  Ex.new { nope }.go
++rescue NameError => e
++  puts e.message
++end
+diff --git a/test/toplevel_include_bare_name_method_missing.rb.expected b/test/toplevel_include_bare_name_method_missing.rb.expected
+new file mode 100644
+index 0000000000..68c1311fc2
+--- /dev/null
++++ b/test/toplevel_include_bare_name_method_missing.rb.expected
+@@ -0,0 +1,8 @@
++start
++hello x
++hello all
++hello L
++inner
++L
++hello all
++undefined local variable or method 'nope' for an instance of Ex
+diff --git a/test/toplevel_include_boxed_answer_stored_block.rb b/test/toplevel_include_boxed_answer_stored_block.rb
+new file mode 100644
+index 0000000000..5b3df7e641
+--- /dev/null
++++ b/test/toplevel_include_boxed_answer_stored_block.rb
+@@ -0,0 +1,84 @@
++# A module included at the top level answers a bare call in a stored block that
++# instance_exec runs, where its method answers a boxed value (an Integer or a
++# Float from `n + 1`) and the object the block runs on has a method_missing.
++module Spec
++  class Options
++    def self.parse(argv) = new
++    def run?(group, line, name) = true
++    def copy(other)
++      other.each { |name| instance_variable_set(name, 1) }
++    end
++    def method_missing(name, *args) = super
++  end
++
++  class Group
++    attr_reader :examples, :after_alls
++
++    def initialize(description, parent, line)
++      @examples = []
++      @after_alls = []
++    end
++
++    def full_description = "group"
++
++    def add_example(description, block)
++      @examples << [description, block] if block
++    end
++  end
++
++  @roots = @stack = []
++
++  def self.current_group = @stack.last
++  def self.describe(description, &block) = add_group(description, [], block)
++
++  def self.add_group(description, line, block)
++    group = Group.new(description, current_group, @roots)
++    @stack.push(group)
++    block.call
++  end
++
++  def self.run(out = nil, argv = []) = Runner.new(out, Options.parse(argv)).run(@roots)
++
++  class Runner
++    def initialize(out, options)
++      @options = options
++    end
++
++    def run(roots, before_suite = [])
++      roots.each { |group| run_group(group, nil, nil) } if run_hooks(before_suite, "before")
++    end
++
++    def run_group(group, state, error)
++      group.examples.each do |description, block, line, pending|
++        next unless @options.run?(group, line, "#{group.full_description} #{description}")
++        run_example(group, description, block, pending, state, error)
++      end
++      run_all_hooks(new_example(group, state), group.after_alls)
++    end
++
++    def run_hooks(hooks, name) = true
++    def run_all_hooks(example, hooks) = hooks.each { |hook| example.instance_exec(&hook) }
++    def new_example(group, state) = Options.new
++
++    def run_example(group, description, block, pending, state, error)
++      example = new_example(group, state)
++      example.instance_exec(&block)
++    end
++  end
++end
++
++def describe(description, &block) = Spec.describe(description, &block)
++def it(description, &block) = Spec.current_group.add_example(description, block)
++at_exit { Spec.run }
++
++module Helpers
++  def one_more(n) = n + 1
++  def listed(n) = [n]
++end
++include Helpers
++
++describe("a helper") do
++  it("answers a number") { puts "one more: #{one_more(1)}" }
++  it("answers an Array") { p listed(2) }
++  it("answers in an iterator") { [1, 2].each { |n| puts one_more(n) } }
++end
+diff --git a/test/toplevel_include_boxed_answer_stored_block.rb.expected b/test/toplevel_include_boxed_answer_stored_block.rb.expected
+new file mode 100644
+index 0000000000..f1e24c594b
+--- /dev/null
++++ b/test/toplevel_include_boxed_answer_stored_block.rb.expected
+@@ -0,0 +1,4 @@
++one more: 2
++[2]
++2
++3
+diff --git a/test/unplaced_module_method_boxed_argument.rb b/test/unplaced_module_method_boxed_argument.rb
+new file mode 100644
+index 0000000000..53b4c50994
+--- /dev/null
++++ b/test/unplaced_module_method_boxed_argument.rb
+@@ -0,0 +1,41 @@
++# A call on a boxed receiver whose only method of the name is in a module
++# nothing includes answers no object: beside a parameter that takes an
++# Integer, it builds and raises NoMethodError.
++class Result
++  def initialize(guard = -1, defaults = -1)
++    @defaults = defaults
++  end
++
++  def total = @defaults
++end
++
++class Signed
++  #: (?Integer guard, ?Integer defaults) -> void
++  def initialize(guard = -1, defaults = -1)
++    @defaults = defaults
++  end
++
++  def total = @defaults
++end
++
++class Router
++  def self.match(route) = Result.new(1, route.defaults)
++  def self.signed(route) = Signed.new(1, route.defaults)
++end
++
++module Names
++  #: () -> String
++  def defaults = "none"
++end
++
++[1, "x"].each do |route|
++  Router.match(route)
++rescue NoMethodError => e
++  puts e.message
++end
++[2, "y"].each do |route|
++  Router.signed(route)
++rescue NoMethodError => e
++  puts e.message
++end
++p Result.new(1, 2).total, Signed.new(1, 3).total
+diff --git a/test/unplaced_module_method_boxed_argument.rb.expected b/test/unplaced_module_method_boxed_argument.rb.expected
+new file mode 100644
+index 0000000000..e9cc9c7657
+--- /dev/null
++++ b/test/unplaced_module_method_boxed_argument.rb.expected
+@@ -0,0 +1,6 @@
++undefined method 'defaults' for an instance of Integer
++undefined method 'defaults' for an instance of String
++undefined method 'defaults' for an instance of Integer
++undefined method 'defaults' for an instance of String
++2
++3
+diff --git a/tools/spin.rb b/tools/spin.rb
+index 5359f39124..6ecccd7881 100644
+--- a/tools/spin.rb
++++ b/tools/spin.rb
+@@ -565,7 +565,7 @@ def newest_native_input(dir, newest, excl)
+ end
+ 
+ # Where a package's compiled objects live. Shared across projects and keyed by
+-# (package, version, toolchain), so the same package is not rebuilt for every
++# (package, version, commit when fetched from git, toolchain), so the same package is not rebuilt for every
+ # consumer.
+ #
+ # SPIN_NATIVE_CACHE relocates it. Two reasons to want that, both from #4115:
+@@ -594,6 +594,9 @@ def native_cache_dir(key)
+   d
+ end
+ 
++# The directory of one package's objects in that cache.
++def native_objs_key(name, dir, version) = name + "-" + version + fetched_rev(dir) + "-" + cc_cache_key
++
+ # Compile one package's carried C into the cache; returns the object list
+ # of PLAIN (.o) entries only. For each .c, a companion "<stem>_mt.o" is
+ # also built with the same -DSP_THREADS -ftls-model=initial-exec the
+@@ -660,7 +663,7 @@ def native_objs_for(name, dir, version)
+   # spellable as one. A CC of "sccache gcc" or "ccache cc" -- what CI and most
+   # developer setups use -- put a space in the path, and the unquoted -o
+   # argument below then split into two words at it.
+-  odir = native_cache_dir(name + "-" + version + "-" + cc_cache_key)
++  odir = native_cache_dir(native_objs_key(name, dir, version))
+   flags_file = File.join(odir,"pkg-config.flags")
+   flags_changed = !File.file?(flags_file) || File.read(flags_file) != package_flags
+   hdr = spinel_hdr_dir
+@@ -1026,6 +1029,14 @@ def gem_version_of(dir)
+   v == "" ? "0.0.0" : v
+ end
+ 
++# "-<short sha>" for a package fetched from git, "" for any other directory. One version
++# can name many commits, so what is cached for a package is named by both.
++def fetched_rev(dir)
++  stamp = File.join(dir, ".spin-sha")
++  return "" unless File.exist?(stamp)
++  "-" + File.read(stamp).strip[0, 12].to_s
++end
++
+ # Fetch (or reuse) a git source; returns "dir\nversion\nsha".
+ def git_fetch(name, url, ref, want_sha)
+   pkgs = cache_packages_dir
+@@ -1076,9 +1087,9 @@ def git_fetch(name, url, ref, want_sha)
+   spin_die("fetch failed: no HEAD sha for " + url) if sha == ""
+   spin_die("fetch verify failed: wanted " + want_sha + ", got " + sha) if want_sha != "" && sha != want_sha
+   ver = gem_version_of(tmp)
+-  final = File.join(pkgs, name + "-" + ver)
++  final = File.join(pkgs, name + "-" + ver + "-" + sha[0, 12].to_s)
+   stamp = File.join(final, ".spin-sha")
+-  # Someone else may have published this exact version while we fetched. Take
++  # Someone else may have published this exact commit while we fetched. Take
+   # theirs rather than removing it: a concurrent caller's `-I` already points
+   # inside that directory, and `rm -rf` on it pulled the include path out from
+   # under a build that was using it.
+@@ -1324,7 +1335,7 @@ class Project
+   # The source a carried-C object was compiled from, or "" when there is no
+   # telling. A bundled package (the compiler's own packages/) compiles beside
+   # its source. A dependency compiles into the shared object cache, one
+-  # directory per (package, version, compiler) whose layout mirrors the
++  # directory per native_objs_key whose layout mirrors the
+   # package tree -- so the object's path below that directory names its source
+   # within the package. `_mt` marks the threaded variant of one source file.
+   def native_source_for(obj)
+@@ -1335,7 +1346,7 @@ class Project
+     return beside if File.exist?(beside)
+     @dep_srcs.split("\n").each do |s|
+       f = s.split("\t")
+-      key = "/" + f[0] + "-" + f[2] + "-" + cc_cache_key + "/"
++      key = "/" + native_objs_key(f[0], f[1], f[2]) + "/"
+       at = obj.index(key)
+       next if at.nil?
+       rel = obj[(at + key.length)..-1].to_s
+@@ -1353,7 +1364,7 @@ class Project
+   def native_source_parts(obj)
+     @dep_srcs.split("\n").each do |s|
+       f = s.split("\t")
+-      key = "/" + f[0] + "-" + f[2] + "-" + cc_cache_key + "/"
++      key = "/" + native_objs_key(f[0], f[1], f[2]) + "/"
+       at = obj.index(key)
+       next if at.nil?
+       rel = obj[(at + key.length)..-1].to_s
+@@ -1408,7 +1419,7 @@ class Project
+       compiler = which(compiler) unless compiler.include?("/")
+       helper = File.join(File.dirname(compiler), "spinel-cext-build")
+       spin_die("C extension builder is missing: " + helper) unless File.executable?(helper)
+-      cache = native_cache_dir("cext-" + fields[0] + "-" + fields[2])
++      cache = native_cache_dir("cext-" + fields[0] + "-" + fields[2] + fetched_rev(fields[1]))
+       output_dirs = []
+       native_build_libs_for(fields[0],fields[1],fields[2],@dep_features[fields[0]] || "", output_dirs)
+       build_output = output_dirs.empty? ? "" : output_dirs[0]
+@@ -2189,8 +2200,8 @@ def cmd_test(prj, files, regen, extra)
+   nproc = 1 if nproc < 1
+   stale = 0
+   cached.each { |c| stale += 1 unless c }
+-  # The compiler splits a generated unit of 4 MB or more into one part per
+-  # core and compiles the parts at once (src/main.c, SPLIT_AUTO_BYTES). Inside
++  # The compiler splits a generated unit of 4 MB or more and compiles its parts
++  # at once, one a core as far as the memory goes (src/main.c, SPLIT_AUTO_BYTES). Inside
+   # the slots xargs already fills, that nests: 4 large tests on 4 cores ran
+   # 16 cc1 at once, each part re-reading the shared header and holding its
+   # own few hundred MB, for no gain on cores that were already busy. When
+diff --git a/tools/spin_e2e.sh b/tools/spin_e2e.sh
+index 54202db614..57705fbd9a 100755
+--- a/tools/spin_e2e.sh
++++ b/tools/spin_e2e.sh
+@@ -429,6 +429,34 @@ echo "$OUT" | grep -q "^cc fast/fast_ext.c$" || fail "touched .c not recompiled"
+ OUT=$(CC="env ${CC:-cc}" "$SPIN" run 2>&1)
+ expect "carried-C with a wrapped CC" "40" "$(echo "$OUT" | tail -1)"
+ 
++# --- one version, two commits: each project keeps its own pin ------------------------
++# The caches were named by version alone, so a second project's fetch replaced the first
++# one's sources, and its carried C could link the object of the other commit.
++(
++  cd "$WORK"
++  git_c() { git -c commit.gpgsign=false -c tag.gpgsign=false -c user.email=spin@e2e -c user.name=spin-e2e "$@"; }
++  mkdir twin && cd twin && git init -q
++  printf '[package]\nname = "twin"\nversion = "1.0.0"\nsources = ["*.c"]\n' > spin.toml
++  printf 'module Twin\n  ffi_func :twin_n, [:int], :int\n  def self.rev = "a"\nend\n' > twin.rb
++  printf '#include <stdint.h>\nintptr_t twin_n(intptr_t x) { return x + 1; }\n' > twin_ext.c
++  git add . && git_c commit -qm a
++  cd "$WORK"
++  for app in twin_a twin_b; do
++    mkdir -p "$app/bin"
++    printf '[package]\nname = "%s"\n\n[dependencies]\ntwin = { git = "file://%s/twin" }\n' "$app" "$WORK" > "$app/spin.toml"
++    printf 'require "twin"\nputs "#{Twin.rev} #{Twin.twin_n(10)}"\n' > "$app/bin/$app.rb"
++  done
++  (cd twin_a && "$SPIN" lock >/dev/null)
++  sed 's/"a"/"b"/' twin/twin.rb > twin.tmp && mv twin.tmp twin/twin.rb
++  sed 's/x + 1/x + 2/' twin/twin_ext.c > twin.tmp && mv twin.tmp twin/twin_ext.c
++  (cd twin && git_c commit -qam b)
++  (cd twin_b && "$SPIN" lock >/dev/null)
++  expect "the first commit" "a 11" "$(cd twin_a && "$SPIN" run 2>&1 | tail -1)"
++  expect "the second commit" "b 12" "$(cd twin_b && "$SPIN" run 2>&1 | tail -1)"
++  (cd twin_a && "$SPIN" clean >/dev/null)
++  expect "the first commit again, offline" "a 11" "$(cd twin_a && SPIN_OFFLINE=1 "$SPIN" run 2>&1 | tail -1)"
++)
++
+ # --- a `spinel --emit-rbs` dump in the tree seeds no build -----------------------
+ # Run at the project root it writes <name>.rbs there, and spin, which seeds the
+ # build with every .rbs in the tree, built from the compiler's own guess: an

@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1224]
+    branches: [ci/upstream-gates-1224-2]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 359eeb152bedcfc374f351997076f626349a1caf
+  BASE: 0f9f0bc5172cdbe757d09111cdb447d678a6de3c
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -17,24 +17,10 @@ jobs:
       matrix:
         fix:
           - unmodified
-          - lookbehind-character-count
-          - kill-during-broadcast
-          - no-method-hash-key
-          - unplaced-module-boxed-call
-          - native-dispatch-argument-once
-          - own-allocate-not-instance
-          - late-include-bare-name
-          - kernel-name-too-many-args
-          - top-def-after-class-methods
-          - stored-block-iterator-call
           - included-method-boxed-answer
-          - operator-answer-boxed-argument
-          - spin-cache-by-commit
-          - split-by-memory
-          - idle-thread-stacks
-          - net-http-uri-types
           - zlib-deflate-speed
-          - ffi-struct-c-header
+          - net-http-uri-types
+          - merged
     env:
       FIX: ${{ matrix.fix }}
     steps:
