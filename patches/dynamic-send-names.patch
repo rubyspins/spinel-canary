@@ -192,7 +192,7 @@ index 5613359e47..967f850979 100644
      for (int k = wc, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == cls;
      for (int k = cls, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == wc;
 diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
-index 1c3c2c1b2a..8e9dac7d1a 100644
+index 1c3c2c1b2a..2d5afb50c9 100644
 --- a/src/analyze_desugar.c
 +++ b/src/analyze_desugar.c
 @@ -15825,6 +15825,303 @@ static void dtb_mm_name(Compiler *c, int mi, const char *nm) {
@@ -264,7 +264,7 @@ index 1c3c2c1b2a..8e9dac7d1a 100644
 +    if (at == 0 && is_send_family(cn) && !send_family_user_answers(c, call, recv, cn)) continue;
 +    /* (`K.new(name)`: K's initialize takes it) */
 +    int k = recv >= 0 && sp_streq(cn, "new") && nt_is_const_ref_kind(nt_kind(nt, recv)) ? const_node_class_index(c, recv) : -1;
-+    int mi = k >= 0 && call_target(c, call, k, "new", CT_CMETHOD, NULL) < 0 ? comp_method_in_chain(c, k, "initialize", NULL) : -1;
++    int mi = k >= 0 && cplan_user_new(c, call, k) < 0 ? cplan_hook_target(c, call, k, "initialize", NULL) : -1;
 +    int pn = mi >= 0 && c->scopes[mi].def_node >= 0 ? nt_ref(nt, c->scopes[mi].def_node, "parameters") : -1, rn2 = 0;
 +    const int *rq = pn >= 0 ? nt_arr(nt, pn, "requireds", &rn2) : NULL;
 +    const char *to = at < rn2 ? nt_str(nt, rq[at], "name") : NULL;
@@ -336,9 +336,7 @@ index 1c3c2c1b2a..8e9dac7d1a 100644
 +  const int *ds = comp_descendants(c, cls, &nd);
 +  for (int s = an_scopes_named_first(c, "initialize"); s >= 0; s = an_scopes_named_next(c, "initialize", s))
 +    for (int i = 0; i < nd; i++) if (c->scopes[s].class_id == ds[i]) return 1;   /* (whose super passes on what it likes) */
-+  /* a `def self.new`, its own or an extended module's, hands its super what it likes, and an alias is a `new` of
-+     another name */
-+  for (int i = -1; i < nd; i++) if (comp_cmethod_in_chain(c, i < 0 ? cls : ds[i], "new", NULL) >= 0) return 1;
++  /* (a `new` of a singleton class or of every object may be cls's, and an alias is a `new` of another name) */
 +  for (int s = an_scopes_named_first(c, "new"); s >= 0; s = an_scopes_named_next(c, "new", s)) {
 +    int k = c->scopes[s].class_id;
 +    if (k < 0 || c->classes[k].is_singleton_of || c->classes[k].core_slot >= 0) return 1;
@@ -357,6 +355,8 @@ index 1c3c2c1b2a..8e9dac7d1a 100644
 +    for (int id = an_calls_named_first(c, names[q]); id >= 0; id = an_calls_named_next(id)) {
 +      const char *cn = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
 +      if (id == e->send || !cn || !sp_streq(cn, names[q]) || dsend_ends_unrun(c, id)) continue;
++      /* (a `def self.new`, the class's own or an extended module's, hands its super what it likes) */
++      for (int i = -1; i < nd && q == 0; i++) if (cplan_user_new(c, id, i < 0 ? cls : ds[i]) >= 0) return 1;
 +      int an = 0, recv = nt_ref(nt, id, "receiver"), first = q >= 4;   /* (a send's own arguments begin past its name) */
 +      const int *av = nt_call_args(nt, id, &an);
 +      if (q >= 2) {
