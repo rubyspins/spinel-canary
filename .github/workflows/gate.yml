@@ -6,7 +6,7 @@ permissions:
   contents: read
 env:
   CC: clang
-  BASE: 61b197e610098b1944b9783aec91dd4c95ccd016
+  BASE: a5efed85a74e93e081fdeb63f28fab3030146280
 jobs:
   gate:
     runs-on: ubuntu-24.04

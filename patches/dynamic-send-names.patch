@@ -192,7 +192,7 @@ index 5613359e47..967f850979 100644
      for (int k = wc, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == cls;
      for (int k = cls, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == wc;
 diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
-index f5dbef3978..6cc266ea33 100644
+index 1c3c2c1b2a..8e9dac7d1a 100644
 --- a/src/analyze_desugar.c
 +++ b/src/analyze_desugar.c
 @@ -15825,6 +15825,303 @@ static void dtb_mm_name(Compiler *c, int mi, const char *nm) {
