@@ -1,7 +1,7 @@
 name: Fork gates
 on:
   push:
-    branches: [ci/fork-gates-1224]
+    branches: [ci/fork-gates-1224-2]
 permissions:
   contents: read
 env:
@@ -16,9 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - unmodified
-          - self-in-bound-method-block
-          - own-operator-answer
+          - ivar-append-boxed-array
     env:
       FIX: ${{ matrix.fix }}
     steps:
