@@ -1,0 +1,114 @@
+name: Upstream gates
+on:
+  push:
+    branches: [ci/upstream-gates-1224]
+permissions:
+  contents: read
+env:
+  CC: clang
+  BASE: 359eeb152bedcfc374f351997076f626349a1caf
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    name: gate / ${{ matrix.fix }}
+    strategy:
+      fail-fast: false
+      matrix:
+        fix:
+          - unmodified
+          - lookbehind-character-count
+          - kill-during-broadcast
+          - no-method-hash-key
+          - unplaced-module-boxed-call
+          - native-dispatch-argument-once
+          - own-allocate-not-instance
+          - late-include-bare-name
+          - kernel-name-too-many-args
+          - top-def-after-class-methods
+          - stored-block-iterator-call
+          - included-method-boxed-answer
+          - operator-answer-boxed-argument
+          - spin-cache-by-commit
+          - split-by-memory
+          - idle-thread-stacks
+          - net-http-uri-types
+          - zlib-deflate-speed
+          - ffi-struct-c-header
+    env:
+      FIX: ${{ matrix.fix }}
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v6
+        with:
+          repository: matz/spinel
+          ref: ${{ env.BASE }}
+          path: spinel
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - name: Apply the patch
+        if: matrix.fix != 'unmodified'
+        working-directory: spinel
+        run: |
+          test "$(git rev-parse HEAD)" = "$BASE"
+          git apply --index "../patches/$FIX.patch"
+          git diff --cached --check
+          git diff --cached --stat
+          ruby tools/gate.rb check
+      - name: Compare the new tests with CRuby
+        if: matrix.fix != 'unmodified'
+        working-directory: spinel
+        run: |
+          ruby -v
+          for t in $(git diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
+            test -f "$t.expected" || continue
+            if grep -q 'not-cruby' "$t"; then echo "not CRuby's: $t"; continue; fi
+            ruby --enable-frozen-string-literal "$t" 2>/dev/null | diff -u "$t.expected" - && echo "matches CRuby: $t"
+          done
+      - name: Install dependencies
+        working-directory: spinel
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq lld
+          make deps
+      - name: Run the new tests on the unmodified compiler
+        if: matrix.fix == 'unmodified'
+        working-directory: spinel
+        run: |
+          make -j"$(nproc)" all > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
+          for p in ../patches/*.patch; do
+            git worktree add -q --detach ../t HEAD; git -C ../t apply --index "$PWD/$p"
+            for t in $(git -C ../t diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
+              test -f "../t/$t.expected" || continue
+              if ! bin/spinel "../t/$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile: $t"
+              elif timeout 60 ../exe 2>/dev/null | cmp -s - "../t/$t.expected"; then echo "passes already: $t"
+              else echo "wrong answer: $t"; fi
+            done
+            git worktree remove --force ../t
+          done | tee ../before.txt
+          cat ../before.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Run the full gate
+        working-directory: spinel
+        shell: bash
+        run: |
+          set -o pipefail
+          make -k -j"$(nproc)" gate 2>&1 | tee ../gate.log
+          grep -Fx 'gate: ALL GREEN' ../gate.log
+      - name: Summarize results
+        if: always()
+        run: |
+          test -f gate.log || exit 0
+          grep -E 'Tests:|Benchmarks:|run-scale:|rubyspec-gate\[|gate:|FAIL|Error [1-9]' gate.log > summary.txt || true
+          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: gate-${{ matrix.fix }}-${{ github.run_attempt }}
+          path: |
+            summary.txt
+            before.txt
+            gate.log
+          retention-days: 14

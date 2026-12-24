@@ -1,0 +1,108 @@
+diff --git a/src/codegen_call_operator.c b/src/codegen_call_operator.c
+index ef6294373c..a8c93eb756 100644
+--- a/src/codegen_call_operator.c
++++ b/src/codegen_call_operator.c
+@@ -2558,6 +2558,10 @@ int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
+         buf_puts(&pcall, ", "); emit_boxed(c, argv[0], &pcall); buf_puts(&pcall, ")");
+       }
+       if (ty_is_object(pres)) emit_unbox_text(c, pres, pcall.p ? pcall.p : "sp_box_nil()", b);
++      /* (a class's own operator answers any kind: a String for `column + value`) */
++      else if (ty_is_object(rt) && !ty_is_nil_void_or_unknown(pres) && repr_of(c, id).kind != RK_BOXED)
++        emit_unbox_repr(c, repr_rendered(c, pres, native_handle_wanted(c, id) || repr_native_call_handle(c, id)),
++                        pcall.p ? pcall.p : "sp_box_nil()", b);
+       /* The named divisions all answer boxed, while inference gives the call
+          whatever class the receiver's own arm promises -- an Integer for
+          `div` and for `remainder` on an Integer receiver, a pair for
+diff --git a/test/object_operator_boxed_argument.rb b/test/object_operator_boxed_argument.rb
+new file mode 100644
+index 0000000000..019bde495d
+--- /dev/null
++++ b/test/object_operator_boxed_argument.rb
+@@ -0,0 +1,37 @@
++# A class's own arithmetic and bitwise operators that answer a String, an
++# Array, a number or another builtin, given a value of unknown type: the
++# answer is unboxed to the type the call has.
++class Sql
++  def initialize(sql) = @sql = sql
++  def +(value) = "#{@sql} + #{value.inspect}"
++  def -(value) = [@sql, value.to_s]
++  def *(value) = value.to_s.size
++  def /(value) = value.to_s.size / 2.0
++  def %(value) = value.to_s.to_sym
++  def &(value) = value.nil?
++  def |(value) = { @sql => value.to_s }
++  def ^(value) = (1..value.to_s.size)
++  def **(value) = +"#{@sql} ** #{value}"
++end
++
++def pick(n) = ["b", nil, 3, 1.5][n]
++def plus(value) = Sql.new("a") + value
++def minus(value) = Sql.new("a") - value
++def times(value) = Sql.new("a") * value
++def over(value) = Sql.new("a") / value
++def rem(value) = Sql.new("a") % value
++def both(value) = Sql.new("a") & value
++def either(value) = Sql.new("a") | value
++def xor(value) = Sql.new("a") ^ value
++def power(value) = Sql.new("a")**value
++
++4.times do |n|
++  v = pick(n)
++  puts plus(v), plus(v).upcase
++  p minus(v), times(v) + 1, over(v) * 2, rem(v), both(v), either(v), xor(v)
++  p power(v) << "!"
++end
++text = Sql.new("a") + pick(0)
++text += "c"
++puts text
++p 1 + 2, pick(2) + 5, pick(0) + "c"
+diff --git a/test/object_operator_boxed_argument.rb.expected b/test/object_operator_boxed_argument.rb.expected
+new file mode 100644
+index 0000000000..0f82deb2f3
+--- /dev/null
++++ b/test/object_operator_boxed_argument.rb.expected
+@@ -0,0 +1,44 @@
++a + "b"
++A + "B"
++["a", "b"]
++2
++1.0
++:b
++false
++{"a" => "b"}
++1..1
++"a ** b!"
++a + nil
++A + NIL
++["a", ""]
++1
++0.0
++:""
++true
++{"a" => ""}
++1..0
++"a ** !"
++a + 3
++A + 3
++["a", "3"]
++2
++1.0
++:"3"
++false
++{"a" => "3"}
++1..1
++"a ** 3!"
++a + 1.5
++A + 1.5
++["a", "1.5"]
++4
++3.0
++:"1.5"
++false
++{"a" => "1.5"}
++1..3
++"a ** 1.5!"
++a + "b"c
++3
++8
++"bc"

@@ -1,0 +1,112 @@
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index 0e54b3ed42..167fe284a8 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -18730,7 +18730,7 @@ static int emit_poly_arity_guard(Compiler *c, int id, Buf *b) {
+ static int g_poly_native_node = -1;
+ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   const NodeTable *nt = c->nt;
+-  if (g_poly_native_node == id || g_argov.n >= MAX_ARG_OVERRIDE || c->n_native_methods == 0) return 0;
++  if (g_poly_native_node == id || c->n_native_methods == 0) return 0;
+   const char *name = nt_str(nt, id, "name");
+   int recv = nt_ref(nt, id, "receiver");
+   if (!name || recv < 0 || nt_kind(nt, id) != NK_CallNode || nt_ref(nt, id, "block") >= 0 || nt_safe_nav(nt, id)) return 0;
+@@ -18740,7 +18740,7 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   if (rr.kind != RK_BOXED || rr.as_ty != TY_POLY) return 0;
+   int argc = 0;
+   const int *argv = nt_call_args(nt, id, &argc);
+-  if (argc > 6) return 0;
++  if (argc > 6 || g_argov.n + argc + 1 > MAX_ARG_OVERRIDE) return 0;
+   for (int i = 0; i < argc; i++) {
+     NodeKind ak = nt_kind(nt, argv[i]);
+     if (ak == NK_SplatNode || ak == NK_KeywordHashNode || ak == NK_BlockArgumentNode) return 0;
+@@ -18766,6 +18766,18 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   }
+   if (!nk) return 0;
+   int tv = hoist_boxed_rooted(c, recv), tr = ++g_tmp;
++  /* (each arm renders the arguments, and the statements an argument hoists
++     would run once for each: one that does more than read is held here, with
++     those before it, for every arm to read) */
++  ViewMark args = view_mark();
++  int held = argc;
++  while (held > 0 && subtree_is_pure_read(c, argv[held - 1])) held--;
++  for (int i = 0; i < held; i++) {
++    TyKind at = repr_as_ty(c, argv[i]);
++    int boxed = at == TY_POLY || ty_is_nil_void_or_unknown(at) || (oint_kind(at) && repr_has_opt(c, argv[i]));
++    if (boxed) at = TY_POLY;
++    view_bind_typed_temp(c, argv[i], hold_operand_pre(c, argv[i], at, boxed, ++g_tmp, 1), at);
++  }
+   buf_puts(b, "({ ");
+   if (so) buf_puts(b, "sp_oint");
+   else if (ret == TY_POLY) buf_puts(b, "sp_RbVal");
+@@ -18793,7 +18805,7 @@ static int emit_poly_native_builtin_name(Compiler *c, int id, Buf *b) {
+   int sv = g_poly_native_node; g_poly_native_node = id;
+   emit_call(c, id, b);
+   g_poly_native_node = sv;
+-  view_unbind(g_argov.n - 1);
++  view_unwind(args);
+   buf_printf(b, "; _t%d; })", tr);
+   return 1;
+ }
+diff --git a/test/boxed_io_buffer_argument_once.rb b/test/boxed_io_buffer_argument_once.rb
+new file mode 100644
+index 0000000000..628725976e
+--- /dev/null
++++ b/test/boxed_io_buffer_argument_once.rb
+@@ -0,0 +1,39 @@
++# spinel: gc-stress
++# An operator or slice on a value that may be an IO::Buffer runs its argument once.
++class Trace
++  attr_reader :log
++  def initialize = @log = []
++  def list(x)
++    @log << x
++    [x, x + 1]
++  end
++  def at(x)
++    @log << x
++    x
++  end
++end
++
++def pass(list) = list.map { |v| v }
++def pick(n) = [[1, 2], 6, "hello", IO::Buffer.for("\xaa\x55\x0f\xf0")][n]
++
++t = Trace.new
++p pick(0) | pass(t.list(2))
++p pick(0) & pass(t.list(1))
++p pick(1) ^ t.at(3)
++p t.log
++
++t = Trace.new
++p pick(0).slice(t.at(0), t.at(1))
++p pick(2).slice(t.at(1), t.at(3))
++p pick(3).slice(t.at(1), t.at(2)).size
++p t.log
++
++# left to right: a plain read before an argument that writes it
++i = 0
++p pick(2).slice(i, (i += 2))
++p i
++
++# the rows the first call takes are gone for a second
++rows = [3, 4]
++take = ->(from) { from.shift(from.size) }
++p pick(0) | pass(take.call(rows))
+diff --git a/test/boxed_io_buffer_argument_once.rb.expected b/test/boxed_io_buffer_argument_once.rb.expected
+new file mode 100644
+index 0000000000..73de5cba6a
+--- /dev/null
++++ b/test/boxed_io_buffer_argument_once.rb.expected
+@@ -0,0 +1,11 @@
++[1, 2, 3]
++[1, 2]
++5
++[2, 1, 3]
++[1]
++"ell"
++2
++[0, 1, 1, 3, 1, 2]
++"he"
++2
++[1, 2, 3, 4]

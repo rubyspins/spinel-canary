@@ -1,0 +1,156 @@
+diff --git a/packages/zlib/sp_zlib.c b/packages/zlib/sp_zlib.c
+index 440b1e02f4..adf9694707 100644
+--- a/packages/zlib/sp_zlib.c
++++ b/packages/zlib/sp_zlib.c
+@@ -416,6 +416,28 @@ static const uint32_t sp_zlib_crc_table[8][256] = {
+   }
+ };
+ 
++/* The product of two polynomials modulo the CRC's, bits reversed as in the
++   CRC: 1 << 31 is x^0. */
++static uint32_t sp_zlib_crc_mul(uint32_t a, uint32_t b) {
++  uint32_t r = 0;
++  for (; a; a <<= 1) {
++    if (a & 0x80000000u) r ^= b;
++    b = b & 1 ? 0xedb88320u ^ (b >> 1) : b >> 1;
++  }
++  return r;
++}
++
++/* The CRC of two runs of bytes joined, from the CRC of each and the length
++   of the second: the first one's is multiplied by x^(8 * len2). */
++static uint32_t sp_zlib_crc_join(uint32_t crc1, uint32_t crc2, uint64_t len2) {
++  uint32_t shift = 0x80000000u, sq = 0x00800000u;   /* x^0, x^8 */
++  for (; len2; len2 >>= 1) {
++    if (len2 & 1) shift = sp_zlib_crc_mul(sq, shift);
++    sq = sp_zlib_crc_mul(sq, sq);
++  }
++  return sp_zlib_crc_mul(shift, crc1) ^ crc2;
++}
++
+ static uint32_t sp_zlib_crc32(uint32_t crc, const unsigned char *p, size_t n) {
+   const uint32_t (*t)[256] = sp_zlib_crc_table;
+   crc = ~crc;
+@@ -3115,6 +3137,25 @@ sp_RbVal sp_zlib_crc32_of(const char *src, sp_RbVal init) {SP_GC_ROOT_STR(src);
+   return sp_box_i64((int64_t)sp_zlib_crc32((uint32_t)sp_unbox_i64(init), (const unsigned char *)src, n));
+ }
+ 
++/* The checksum of two strings joined, from the checksum of each and the
++   length of the second. A negative length, which some versions of libz never
++   return from, answers 0xffffffff as adler32_combine does. */
++sp_RbVal sp_zlib_crc32_combine(sp_RbVal crc1, sp_RbVal crc2, sp_int len2) {
++  uint32_t c = 0xffffffffu;
++  if (len2 >= 0) c = sp_zlib_crc_join((uint32_t)sp_unbox_i64(crc1), (uint32_t)sp_unbox_i64(crc2), (uint64_t)len2);
++  return sp_box_i64((int64_t)c);
++}
++
++sp_RbVal sp_zlib_adler32_combine(sp_RbVal adler1, sp_RbVal adler2, sp_int len2) {
++  if (len2 < 0) return sp_box_i64((int64_t)0xffffffffu);
++  const uint64_t base = 65521;
++  uint32_t x = (uint32_t)sp_unbox_i64(adler1), y = (uint32_t)sp_unbox_i64(adler2);
++  uint64_t n = (uint64_t)len2 % base, a1 = x & 0xffff, a2 = y & 0xffff;
++  uint64_t a = (a1 + a2 + base - 1) % base;
++  uint64_t b = (n * a1 + (x >> 16) + (y >> 16) + base - n) % base;
++  return sp_box_i64((int64_t)(b << 16 | a));
++}
++
+ sp_RbVal sp_zlib_adler32_of(const char *src, sp_RbVal init) {SP_GC_ROOT_STR(src);
+   size_t n = src ? sp_str_byte_len(src) : 0;
+   return sp_box_i64((int64_t)sp_zlib_adler32((uint32_t)sp_unbox_i64(init), (const unsigned char *)src, n));
+diff --git a/packages/zlib/test/zlib_checksum_combine.rb b/packages/zlib/test/zlib_checksum_combine.rb
+new file mode 100644
+index 0000000000..feba0a48c7
+--- /dev/null
++++ b/packages/zlib/test/zlib_checksum_combine.rb
+@@ -0,0 +1,26 @@
++# The checksum of two strings joined, from each one's checksum and the length
++# of the second; and crc32 over lengths on both sides of the 24 KB from which
++# it runs in three lanes where the CPU has a CRC instruction.
++require "zlib"
++
++a = "hello " * 1000
++b = "world"
++p Zlib.crc32_combine(Zlib.crc32(a), Zlib.crc32(b), b.bytesize) == Zlib.crc32(a + b)
++p Zlib.adler32_combine(Zlib.adler32(a), Zlib.adler32(b), b.bytesize) == Zlib.adler32(a + b)
++p Zlib.crc32_combine(1, 2, 0), Zlib.adler32_combine(1, 2, 0)
++p Zlib.crc32_combine(0xffffffff, 0x12345678, 1 << 40)
++p Zlib.adler32_combine(0xfff0fff0, 0xfff0fff0, 65_520), Zlib.adler32_combine(1, 2, -1)
++begin
++  Zlib.crc32_combine(1 << 64, 1, 1)
++rescue RangeError => e
++  puts e.message
++end
++
++data = Array.new(80_000) { |i| (i * i + i / 7) & 255 }.pack("C*")
++[7, 8, 24_575, 24_576, 24_577, 49_151, 49_159, 79_999, 80_000].each do |n|
++  s = data.byteslice(0, n)
++  half = n / 3
++  whole = Zlib.crc32(s)
++  parts = Zlib.crc32(s.byteslice(half, n), Zlib.crc32(s.byteslice(0, half)))
++  p [n, whole, parts == whole, Zlib.crc32(data.byteslice(1, n - 1))]
++end
+diff --git a/packages/zlib/test/zlib_checksum_combine.rb.expected b/packages/zlib/test/zlib_checksum_combine.rb.expected
+new file mode 100644
+index 0000000000..5ea209170f
+--- /dev/null
++++ b/packages/zlib/test/zlib_checksum_combine.rb.expected
+@@ -0,0 +1,17 @@
++true
++true
++3
++2
++3764202719
++65518
++4294967295
++bignum too big to convert into 'unsigned long'
++[7, 1704790824, true, 1228109301]
++[8, 788892668, true, 3612052459]
++[24575, 1920451327, true, 2036509187]
++[24576, 2859946477, true, 511179442]
++[24577, 772870304, true, 3580976238]
++[49151, 3062929995, true, 659687725]
++[49159, 2216992997, true, 4240888935]
++[79999, 2086870024, true, 2249582959]
++[80000, 2048480196, true, 2838876618]
+diff --git a/packages/zlib/zlib.rb b/packages/zlib/zlib.rb
+index fa38f39c0d..a384f338a3 100644
+--- a/packages/zlib/zlib.rb
++++ b/packages/zlib/zlib.rb
+@@ -2,7 +2,8 @@
+ # (RFC 1952) over the package's own C (sp_zlib.c).
+ #
+ # What is here: Zlib.inflate / .deflate and the Inflate / Deflate objects,
+-# GzipReader / GzipWriter over a whole file, crc32 and adler32.
++# GzipReader / GzipWriter over a whole file, crc32 and adler32 and their
++# combine forms.
+ #
+ # What is absent is absent the way a subset is:
+ #
+@@ -97,6 +98,8 @@ module Zlib
+     native_func :last_code,  [],                    :int,    "sp_zlib_last_code"
+     native_func :crc32,      [:string, :any],       :any,    "sp_zlib_crc32_of"
+     native_func :adler32,    [:string, :any],       :any,    "sp_zlib_adler32_of"
++    native_func :crc32_combine,   [:any, :any, :int], :any, "sp_zlib_crc32_combine"
++    native_func :adler32_combine, [:any, :any, :int], :any, "sp_zlib_adler32_combine"
+     native_func :last_error, [],                    :cstring, "sp_zlib_last_error"
+ 
+     native_struct "Zlib::DeflateState", "sp_zlib_deflater", "sp_zlib_deflater_fin"
+@@ -117,6 +120,18 @@ module Zlib
+     Native.adler32(str, adler)
+   end
+ 
++  # The checksum of two strings joined, from the checksum of each and the
++  # length of the second.
++  def crc32_combine(crc1, crc2, len2)
++    raise RangeError, "bignum too big to convert into 'unsigned long'" if crc1.bit_length > 64 || crc2.bit_length > 64
++    Native.crc32_combine(crc1, crc2, len2)
++  end
++
++  def adler32_combine(adler1, adler2, len2)
++    raise RangeError, "bignum too big to convert into 'unsigned long'" if adler1.bit_length > 64 || adler2.bit_length > 64
++    Native.adler32_combine(adler1, adler2, len2)
++  end
++
+   # The 256 entries of the CRC-32 table (polynomial 0xedb88320), as zlib's
+   # get_crc_table answers them.
+   def crc_table

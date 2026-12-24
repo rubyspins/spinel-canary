@@ -1,0 +1,148 @@
+diff --git a/docs/FFI.md b/docs/FFI.md
+index 32408e34ae..4ad7e938a4 100644
+--- a/docs/FFI.md
++++ b/docs/FFI.md
+@@ -434,6 +434,14 @@ puts M.Point_get_x(pt)     # => 3
+ A struct pointer is a `:ptr`, so it can be handed to any `ffi_func`
+ argument declared that way -- which is how a C function fills one in.
+ 
++An optional third argument names a header declaring an existing C typedef.
++For example, `ffi_struct :div_t, [[:rem, :int]], "stdlib.h"` uses the full
++layout of `div_t` and exposes only its remainder. Use the exact C types
++of the selected fields. The C compiler checks each with C11 `_Generic`,
++so a typed pointer cannot be declared as `:ptr` (void pointer).
++The header is included in the generated translation unit. Avoid conflicting
++extern declarations. As with other structs, free each allocated pointer.
++
+ #### Passing a struct by value
+ 
+ An `ffi_func` argument or return spec that names an `ffi_struct` of the
+diff --git a/mk/test.mk b/mk/test.mk
+index bd6603538f..0da0c76ea9 100644
+--- a/mk/test.mk
++++ b/mk/test.mk
+@@ -1656,6 +1656,12 @@ reject-test: string-minus-reject-test $(SPINEL)
+ 	  echo "reject-test: FAIL (string_split_local_each_rescue_modifier_retry compiled)"; ok=0; \
+ 	else grep -q "unsupported retry (outside rescue)" "$$tmp/r.out" || \
+ 	  { echo "reject-test: FAIL (string_split_local_each_rescue_modifier_retry rejected without saying why)"; head -5 "$$tmp/r.out"; ok=0; }; fi; \
++	t=test/reject/ffi_struct_header_path.rb; \
++	if $(SPINEL) "$$t" -c -o "$$tmp/r.c" >"$$tmp/r.out" 2>&1 || ! grep -q 'relative C header' "$$tmp/r.out"; then \
++	  echo "reject-test: FAIL (ffi_struct header path)"; head -5 "$$tmp/r.out"; ok=0; fi; \
++	t=test/reject/ffi_struct_header_type.rb; \
++	if $(SPINEL) "$$t" -o "$$tmp/fsh" >"$$tmp/r.out" 2>&1 || ! grep -q 'ffi_struct div_t.rem type mismatch' "$$tmp/r.out"; then \
++	  echo "reject-test: FAIL (ffi_struct field mismatch)"; head -5 "$$tmp/r.out"; ok=0; fi; \
+ 	t=test/reject/ffi_source_undeclared_call.rb; \
+ 	if $(SPINEL) "$$t" -o "$$tmp/fsu" >"$$tmp/r.out" 2>&1; then \
+ 	  echo "reject-test: FAIL (an ffi_source call to an undeclared function built)"; ok=0; \
+diff --git a/src/analyze_scope.c b/src/analyze_scope.c
+index 99881399bd..f8a1251d63 100644
+--- a/src/analyze_scope.c
++++ b/src/analyze_scope.c
+@@ -9483,6 +9483,11 @@ void register_ffi_decls(Compiler *c) {
+         int sidx = c->n_ffi_structs++;
+         c->ffi_structs[sidx].mod     = sp_xstrdup(mname);
+         c->ffi_structs[sidx].name    = sp_xstrdup(sname);
++        const char *header = an == 3 ? ffi_arg_str(nt, args[2]) : NULL;
++        if (an > 2 && (!header || !*header || strstr(header, "..") || header[0] == '/' ||
++                       header[strspn(header, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")]))
++          ffi_decl_error(c, s, "ffi_struct expects a relative C header name as third argument");
++        c->ffi_structs[sidx].header = header ? sp_xstrdup(header) : NULL;
+         c->ffi_structs[sidx].fields  = fields;
+         c->ffi_structs[sidx].nfields = nf;
+         continue;
+diff --git a/src/codegen.c b/src/codegen.c
+index 10093273a1..f325003870 100644
+--- a/src/codegen.c
++++ b/src/codegen.c
+@@ -31601,6 +31601,18 @@ static void emit_ffi_decls(Compiler *c, Buf *b) {
+        so the generated accessors use plain member access, not manual offsets.
+        Ahead of the externs, whose prototypes name a struct passed by value. */
+     for (int si = 0; si < cf->n_ffi_structs; si++) {
++      const FfiStruct *st = &cf->ffi_structs[si];
++      if (st->header) {
++        buf_printf(b, "#include <%s>\ntypedef %s sp_ffi_struct_%s_%s;\n",
++                   st->header, st->name, st->mod, st->name);
++        for (int f = 0; f < st->nfields; f++) {
++          const FfiField *field = &st->fields[f];
++          buf_printf(b, "_Static_assert(_Generic(((%s *)0)->%s, %s: 1, default: 0), "
++                        "\"ffi_struct %s.%s type mismatch\");\n",
++                     st->name, field->name, ffi_c_type(field->spec), st->name, field->name);
++        }
++        continue;
++      }
+       buf_puts(b, "typedef struct { ");
+       for (int f = 0; f < cf->ffi_structs[si].nfields; f++)
+         buf_printf(b, "%s %s; ", ffi_c_type(cf->ffi_structs[si].fields[f].spec),
+diff --git a/src/compiler.h b/src/compiler.h
+index dbfede0444..72e3dc1a45 100644
+--- a/src/compiler.h
++++ b/src/compiler.h
+@@ -1419,7 +1419,7 @@ typedef struct { char *mod; char *name; char **arg_specs; int nargs; char *ret_s
+                                        own calls, so it does not refuse an offload declared outside the packages */
+ } FfiCallback;
+ typedef struct { char *name; char *spec; } FfiField;                 /* one ffi_struct member */
+-typedef struct { char *mod; char *name; FfiField *fields; int nfields; } FfiStruct; /* ffi_struct */
++typedef struct { char *mod; char *name; FfiField *fields; int nfields; char *header; } FfiStruct; /* ffi_struct */
+ /* ffi_struct method dispatch (see ffi_struct_method, declared below Compiler). */
+ enum { FFI_SM_NONE = 0, FFI_SM_NEW, FFI_SM_GET, FFI_SM_SET };
+ typedef struct { char *mod; char *names; } FfiLib;   /* names: ;-separated lib names, or "" */
+diff --git a/test/collect/refusals.expected b/test/collect/refusals.expected
+index 29c0ec17b4..a6e4f49730 100644
+--- a/test/collect/refusals.expected
++++ b/test/collect/refusals.expected
+@@ -3148,6 +3148,12 @@ spinel: test/reject/ffi_ptr_ruby_object.rb:11: unsupported ffi pointer argument
+ spinel: 1 refusal, nothing written
+ == test/reject/ffi_source_undeclared_call.rb [default] rc=0
+ == test/reject/ffi_source_undeclared_call.rb [promote] rc=0
++== test/reject/ffi_struct_header_path.rb [default] rc=1
++spinel: test/reject/ffi_struct_header_path.rb:2: ffi_struct expects a relative C header name as third argument
++== test/reject/ffi_struct_header_path.rb [promote] rc=1
++spinel: test/reject/ffi_struct_header_path.rb:2: ffi_struct expects a relative C header name as third argument
++== test/reject/ffi_struct_header_type.rb [default] rc=0
++== test/reject/ffi_struct_header_type.rb [promote] rc=0
+ == test/reject/fiber_prepended_initialize_early_return.rb [default] rc=1
+ spinel: test/reject/fiber_prepended_initialize_early_return.rb:14: a builtin class's `new` does not run the initialize the program defines on it (a reopening's or a prepended module's): CRuby calls it, the builtin construction does not
+ spinel: 1 refusal, nothing written
+diff --git a/test/ffi_struct_header.rb b/test/ffi_struct_header.rb
+new file mode 100644
+index 0000000000..6acc8a9423
+--- /dev/null
++++ b/test/ffi_struct_header.rb
+@@ -0,0 +1,11 @@
++# spinel: not-cruby -- native FFI members use the platform header.
++module Native
++  ffi_struct :div_t, [[:rem, :int]], "stdlib.h"
++  ffi_func :free, [:ptr], :void
++  ffi_source "int check_div(void *p) { return ((div_t *)p)->rem; }"
++  ffi_func :check_div, [:ptr], :int
++end
++p = Native.div_t_new
++Native.div_t_set_rem(p, 17)
++puts Native.check_div(p)
++Native.free(p)
+diff --git a/test/ffi_struct_header.rb.expected b/test/ffi_struct_header.rb.expected
+new file mode 100644
+index 0000000000..98d9bcb75a
+--- /dev/null
++++ b/test/ffi_struct_header.rb.expected
+@@ -0,0 +1 @@
++17
+diff --git a/test/reject/ffi_struct_header_path.rb b/test/reject/ffi_struct_header_path.rb
+new file mode 100644
+index 0000000000..833a53cd17
+--- /dev/null
++++ b/test/reject/ffi_struct_header_path.rb
+@@ -0,0 +1,3 @@
++module Native
++  ffi_struct :div_t, [[:rem, :int]], "../stdlib.h"
++end
+diff --git a/test/reject/ffi_struct_header_type.rb b/test/reject/ffi_struct_header_type.rb
+new file mode 100644
+index 0000000000..2b61e109a6
+--- /dev/null
++++ b/test/reject/ffi_struct_header_type.rb
+@@ -0,0 +1,4 @@
++# div_t.rem is an int. Even an unused selected field must match the header.
++module Native
++  ffi_struct :div_t, [[:rem, :double]], "stdlib.h"
++end
