@@ -1,7 +1,7 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1225-2]
+    branches: [ci/upstream-gates-1225-3]
 permissions:
   contents: read
 env:
@@ -16,16 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - file-read-length-list
-          - op-assign-boxed-array
-          - record-to-h-super
-          - env-default-widened
-          - dropped-answers
-          - store-keywords-hash
-          - method-missing-handle
+          - macro-guess-define-method
+          - undefined-constant-condition
+          - object-method-array-op-name
+          - kept-block-iterators
+          - top-def-unknown-bare-name
           - enum-block-private-self
-          - instance-exec-object-method
-          - bound-method-block-self
     env:
       FIX: ${{ matrix.fix }}
     steps:
@@ -40,6 +36,9 @@ jobs:
           persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
+      - name: Install the gem the new tests compare with
+        if: matrix.fix == 'enum-block-private-self'
+        run: gem install sqlite3
       - name: Apply the patch
         if: matrix.fix != 'unmodified'
         working-directory: spinel
