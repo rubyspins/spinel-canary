@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1225-3]
+    branches: [ci/upstream-gates-1225-4]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 639c96cdb0d511d7f81875cbb050735a7a0e26c9
+  BASE: 448f359aa77c46e57cd33c7255f0c3a60753d600
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -16,12 +16,10 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - macro-guess-define-method
-          - undefined-constant-condition
-          - object-method-array-op-name
+          - unmodified
+          - send-writers-stale-pool
+          - instance-exec-object-method
           - kept-block-iterators
-          - top-def-unknown-bare-name
-          - enum-block-private-self
     env:
       FIX: ${{ matrix.fix }}
     steps:

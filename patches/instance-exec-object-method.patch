@@ -1,0 +1,239 @@
+diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
+index 3085d8cca..e98e69f66 100644
+--- a/src/analyze_desugar.c
++++ b/src/analyze_desugar.c
+@@ -4338,6 +4338,21 @@ static int tpo_stmt_of(const NodeTable *nt, int st) {
+   return st;
+ }
+ 
++/* The statements of the block a top-level statement's receiverless call holds (`describe "x" do def helper ... end`),
++   whose defs are top-level defs as one in an `if` is; -1 for any other statement, and for a call that runs its block
++   on another self or keeps it as a method's body */
++static int tpo_block_stmts(const NodeTable *nt, int st) {
++  static const char *const rebinds[] = { "instance_eval", "instance_exec", "class_eval", "class_exec", "module_eval",
++                                         "module_exec", "define_method", "define_singleton_method", "refine", NULL };
++  if (nt_kind(nt, st) != NK_CallNode || nt_ref(nt, st, "receiver") >= 0) return -1;
++  int blk = nt_ref(nt, st, "block");
++  const char *nm = nt_str(nt, st, "name");
++  if (!nm || blk < 0 || nt_kind(nt, blk) != NK_BlockNode) return -1;
++  for (int i = 0; rebinds[i]; i++) if (sp_streq(nm, rebinds[i])) return -1;
++  int body = nt_ref(nt, blk, "body");
++  return body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? body : -1;
++}
++
+ static void tpo_scan_stmts(const NodeTable *nt, int stmts, int *sect, int in_top_body,
+                            TpoEntry **ents, int *nent, int *cap) {
+   if (stmts < 0 || nt_kind(nt, stmts) != NK_StatementsNode) return;
+@@ -4439,6 +4454,14 @@ static void tpo_scan_stmts(const NodeTable *nt, int stmts, int *sect, int in_top
+       *sect = saved;
+       continue;
+     }
++    int inner = tpo_block_stmts(nt, st);
++    if (inner >= 0) {
++      int s2 = BVIS_PRIVATE;
++      tpo_scan_expr(nt, nt_ref(nt, st, "arguments"), 0, ents, nent, cap);
++      tpo_scan_expr(nt, nt_ref(nt, nt_ref(nt, st, "block"), "parameters"), 0, ents, nent, cap);
++      tpo_scan_stmts(nt, inner, &s2, 0, ents, nent, cap);
++      continue;
++    }
+     tpo_scan_expr(nt, st, 0, ents, nent, cap);
+   }
+ }
+@@ -4530,7 +4553,14 @@ static void tpo_mark_self_stmts(const NodeTable *nt, int stmts, int in_top_body,
+       int ec = nt_ref(nt, st, "else_clause");
+       if (ec >= 0) tpo_mark_self_stmts(nt, nt_ref(nt, ec, "statements"), 0, ents, nent, visited);
+     }
+-    else tpo_mark_late_refs(nt, st, ents, nent);
++    else {
++      int inner = tpo_block_stmts(nt, st);
++      if (inner >= 0) {
++        tpo_mark_late_refs(nt, nt_ref(nt, st, "arguments"), ents, nent);
++        tpo_mark_self_stmts(nt, inner, 0, ents, nent, visited);
++      }
++      else tpo_mark_late_refs(nt, st, ents, nent);
++    }
+   }
+ }
+ 
+@@ -4867,6 +4897,10 @@ static int tpo_rewrite_stmts(NodeTable *nt, int stmts, int *sect, int in_top_bod
+       if (ec >= 0) { int s2 = saved; changed |= tpo_rewrite_stmts(nt, nt_ref(nt, ec, "statements"), &s2, 0, ents, nent); }
+       *sect = saved;
+     }
++    else {
++      int inner = tpo_block_stmts(nt, st), s2 = BVIS_PRIVATE;
++      if (inner >= 0) changed |= tpo_rewrite_stmts(nt, inner, &s2, 0, ents, nent);
++    }
+   }
+   /* (a list's value is its last statement's, the def's name, which the reopening of Object around it does not answer
+      where a compound statement's value is written) */
+diff --git a/src/analyze_infer.c b/src/analyze_infer.c
+index e83c96222..d67ee56ae 100644
+--- a/src/analyze_infer.c
++++ b/src/analyze_infer.c
+@@ -10702,6 +10702,11 @@ static int infer_receiverless_call(Compiler *c, int id, const NodeTable *nt, con
+       if (imi >= 0) { *out = an_user_call(c, id, imi, UC_IE, iec); return 1; }
+       TyKind at;
+       if (argc == 0 && attr_reader_ty(c, iec, name, &at)) { *out = at; return 1; }
++      /* (Object's own is every object's, as the implicit-self arm above has it; a yielding one given a block
++         answers what its proc form does) */
++      int oc = comp_core_class(c, CORE_OBJECT);
++      int omi = oc >= 0 && oc != iec ? call_target(c, id, oc, name, 0, NULL) : -1;
++      if (omi >= 0) { *out = c->scopes[omi].yields && nt_ref(nt, id, "block") >= 0 ? TY_POLY : c->scopes[omi].ret; return 1; }
+     }
+     int pk[64], npk = ie_poly_classes_at(c, id, pk, 64);
+     TyKind pr = TY_UNKNOWN;
+diff --git a/test/instance_exec_forwarded_block_object_def.rb b/test/instance_exec_forwarded_block_object_def.rb
+new file mode 100644
+index 000000000..0de1510b3
+--- /dev/null
++++ b/test/instance_exec_forwarded_block_object_def.rb
+@@ -0,0 +1,15 @@
++# The value of a top-level def called in a block that a method hands to
++# instance_exec. The private method of Row puts the def on Object.
++class Row
++  private
++
++  def ids(text) = [text]
++end
++
++class Example
++  def run(&) = instance_exec(&)
++end
++
++def ids(list) = list.map { |item| item + 1 }
++
++p(Example.new.run { ids([4]) })
+diff --git a/test/instance_exec_forwarded_block_object_def.rb.expected b/test/instance_exec_forwarded_block_object_def.rb.expected
+new file mode 100644
+index 000000000..5964e1244
+--- /dev/null
++++ b/test/instance_exec_forwarded_block_object_def.rb.expected
+@@ -0,0 +1 @@
++[5]
+diff --git a/test/instance_exec_top_def_behind_hidden_method.rb b/test/instance_exec_top_def_behind_hidden_method.rb
+new file mode 100644
+index 000000000..9abfcc390
+--- /dev/null
++++ b/test/instance_exec_top_def_behind_hidden_method.rb
+@@ -0,0 +1,96 @@
++# A top-level def called in a block instance_exec runs, where another class
++# hides a method of its name: the def is Object's, and its value is the call's.
++class Row
++  attr_reader :state
++
++  def initialize = @state = 3
++
++  private
++
++  def ids(text) = [text]
++
++  protected
++
++  def names(text) = [text]
++end
++
++# Runs a block it is handed at once.
++class Example
++  def run(&) = instance_exec(&)
++end
++
++class Named
++  def run(&block) = instance_exec(&block)
++end
++
++# Keeps the block and runs it later.
++class Kept
++  def initialize(&block) = @block = block
++  def run = instance_exec(&@block)
++end
++
++# Has a method of the name itself, which comes first.
++class Own
++  def run(&) = instance_exec(&)
++
++  private
++
++  def ids(text) = "own #{text}"
++end
++
++def ids(list) = list.map { |item| item + 1 }
++def names(list) = list.map(&:to_s)
++def state = "top"
++def each_id(list) = list.map { |item| yield item }
++
++p Row.new.state
++p(Example.new.run { ids([4]) })
++p(Example.new.run { names([4]) })
++p(Example.new.run { state })
++p(Example.new.run { [ids([4]), state] })
++p(Example.new.run { each_id([4]) { |id| id * 2 } })
++p(Named.new.run { ids([5]) })
++value = Named.new.run { ids([6]) }
++p value.sum
++p(Kept.new { ids([7]) }.run)
++p(Kept.new { names([7]) }.run)
++p(Kept.new { state }.run)
++p(Own.new.run { ids([8]) })
++
++# A def of Object written as such.
++class Object
++  def twice(value) = value * 2
++end
++
++p(Example.new.run { twice(4) })
++p(Example.new.run { twice("ab") })
++
++# A def in the block of a top-level call, as a spec's `describe` holds its helpers.
++EXAMPLES = []
++def describe(_name, &block) = block.call
++def it(&block) = EXAMPLES << Kept.new(&block)
++
++class Table
++  def totals = [rows(2), label]
++
++  private
++
++  def rows(count) = count
++  def label = "table"
++end
++
++describe "a table" do
++  def rows(count) = Array.new(count) { |index| index }
++  def label = "helper"
++
++  it { rows(3) }
++  it { [1, 2].map { |count| rows(count) } }
++  it { label }
++
++  describe "within another" do
++    it { rows(1) }
++  end
++end
++
++p Table.new.totals
++EXAMPLES.each { |example| p example.run }
+diff --git a/test/instance_exec_top_def_behind_hidden_method.rb.expected b/test/instance_exec_top_def_behind_hidden_method.rb.expected
+new file mode 100644
+index 000000000..d78020781
+--- /dev/null
++++ b/test/instance_exec_top_def_behind_hidden_method.rb.expected
+@@ -0,0 +1,19 @@
++3
++[5]
++["4"]
++"top"
++[[5], "top"]
++[8]
++[6]
++7
++[8]
++["7"]
++"top"
++"own [8]"
++8
++"abab"
++[2, "table"]
++[0, 1, 2]
++[[0], [0, 1]]
++"helper"
++[0]
