@@ -1,29 +1,39 @@
 name: Upstream gates
+# Each fix's gate runs as parallel legs that together run what `make gate`
+# runs. The corpus and ruby/spec are sliced with the Makefile's own
+# TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1225-19]
+    branches: [ci/fork-gates-1225-20]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 0e1d0ba6dd6210b5e33c8f56f32d66f6e5f423cb
+  TEST_SHARDS: 5
+  SPEC_SHARDS: 2
+  LEGS: gate-test gate-bench gate-optcarrot gate-rubyboy gate-compile-time gate-pkg-ondemand gate-props gate-method-table gate-mcu-defines
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
-    name: gate / ${{ matrix.fix }}
+    timeout-minutes: 120
+    name: ${{ matrix.fix }} / ${{ matrix.leg }}
     strategy:
       fail-fast: false
       matrix:
+        # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - unmodified
-          - store-beside-own-store
-          - undefined-constant-condition
+          - safe-nav-own-method-answer@39ba474ec363b5afa392f77019e8b5642c62717e
+        leg: [test-1, test-2, test-3, test-4, test-5, spec-1, spec-2, props, rest]
     env:
-      FIX: ${{ matrix.fix }}
+      FIXAT: ${{ matrix.fix }}
+      LEG: ${{ matrix.leg }}
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
+      - name: Read the fix and its base
+        run: |
+          echo "FIX=${FIXAT%@*}" >> "$GITHUB_ENV"
+          echo "BASE=${FIXAT#*@}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
         with:
           repository: rubyspins/spinel
@@ -33,22 +43,19 @@ jobs:
           persist-credentials: false
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
-      - name: Install the gem the new tests compare with
-        if: matrix.fix == 'enum-block-private-self'
-        run: gem install sqlite3
       - name: Apply the patch
-        if: matrix.fix != 'unmodified'
+        if: env.FIX != 'unmodified'
         working-directory: spinel
         run: |
           test "$(git rev-parse HEAD)" = "$BASE"
           git apply --index "../patches/$FIX.patch"
           git diff --cached --check
           git diff --cached --stat
-          ruby tools/gate.rb check
-      - name: Compare the new tests with CRuby
-        if: matrix.fix != 'unmodified'
+      - name: Check the patch and compare its new tests with CRuby
+        if: env.FIX != 'unmodified' && matrix.leg == 'props'
         working-directory: spinel
         run: |
+          ruby tools/gate.rb check
           ruby -v
           for t in $(git diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
             test -f "$t.expected" || continue
@@ -61,11 +68,15 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
           make deps
-      - name: Build and run the new tests
+      - name: Build
+        working-directory: spinel
+        run: |
+          make -j"$(nproc)" all > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
+      - name: Run the new tests
+        if: env.FIX != 'unmodified' && matrix.leg == 'props'
         working-directory: spinel
         run: |
           ulimit -s 65520 || true
-          make -j"$(nproc)" all > ../build0.log 2>&1 || { tail -30 ../build0.log; exit 1; }
           bad=0
           for t in $(git diff --cached --name-only -- test packages | grep '\.rb$'); do
             test -f "$t.expected" || continue
@@ -74,13 +85,60 @@ jobs:
             else echo "wrong answer: $t"; head -5 ../err; bad=1; fi
           done
           exit $bad
+      - name: Run the leg
+        working-directory: spinel
+        shell: bash
+        run: |
+          set -o pipefail
+          # the reports alone: plan_check judges all the legs' together, in `verdict`
+          plan_report() {
+            tools/plan_check.sh --from-results "$1" -v > ../plan.txt
+            grep -q '^plan-check: strict programs:' ../plan.txt || { echo "plan-check: no report"; return 1; }
+          }
+          leg() {
+            # a leg added to the Makefile and not here must not be skipped in silence
+            has=$(sed -n 's/^gate-legs: .*gate-rubyspec) //p' Makefile)
+            test "$has" = "$LEGS" || { echo "gate-legs has changed: $has"; return 1; }
+            timeout=$(make -s --no-print-directory --eval='show-timeout: ; @echo $(SPINEL_TIMEOUT)' show-timeout)
+            make -j"$(nproc)" $timeout || return 1
+            make -s test-list LIST=run TEST_SHARD= | sort > ../all.txt
+            case $LEG in
+            test-*)
+              k=${LEG#test-}; shard=$k/$TEST_SHARDS
+              make -s test-list LIST=run TEST_SHARD=$shard | sort > ../own.txt
+              echo "coverage: tests $shard $(wc -l < ../own.txt) of $(wc -l < ../all.txt)"
+              goal=test-corpus; [ $k = 1 ] && goal=test
+              rc=0
+              make -j"$(nproc)" gate-pch || rc=1
+              make -k -j"$(nproc)" $goal OPT=-O0 TEST_PLAN_CHECK=--plan-check TEST_SHARD=$shard || rc=1
+              # the programs of the other slices and of `rest` are checked there
+              ls test/*.rb benchmark/*.rb packages/*/test/*.rb test/reject/*.rb test/collect/*.rb | sort |
+                comm -23 - ../own.txt | sed 's/$/: checked in another leg/' > build/test-results/other-legs.plan
+              plan_report build/test-results || rc=1
+              return $rc;;
+            spec-*)
+              echo "coverage: rubyspec ${LEG#spec-}/$SPEC_SHARDS"
+              make -k -j"$(nproc)" gate-rubyspec RUBYSPEC_SHARD=${LEG#spec-}/$SPEC_SHARDS;;
+            props) make -k -j"$(nproc)" gate-props;;
+            rest)
+              rc=0
+              make -k -j"$(nproc)" $(echo $LEGS | tr ' ' '\n' | grep -vx 'gate-test\|gate-props') || rc=1
+              mkdir -p build/other-legs
+              sed 's/$/: checked in another leg/' ../all.txt > build/other-legs/tests.plan
+              plan_report build/other-legs || rc=1
+              cp tools/plan_check.awk tools/plan_check.sh ..
+              return $rc;;
+            esac
+          }
+          if leg 2>&1 | tee ../gate.log; then echo "leg $LEG: GREEN" | tee -a ../gate.log
+          else echo "leg $LEG: RED" | tee -a ../gate.log; exit 1; fi
       - name: Run the new tests on the unmodified compiler
-        if: matrix.fix == 'unmodified'
+        if: env.FIX == 'unmodified' && matrix.leg == 'props' && always()
         working-directory: spinel
         run: |
-          make -j"$(nproc)" all > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
           for p in ../patches/*.patch; do
-            git worktree add -q --detach ../t HEAD; git -C ../t apply --index "$PWD/$p"
+            git worktree add -q --detach ../t HEAD
+            git -C ../t apply --index "$PWD/$p" || { echo "for another base: $p"; git worktree remove --force ../t; continue; }
             for t in $(git -C ../t diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
               test -f "../t/$t.expected" || continue
               if ! bin/spinel "../t/$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile: $t"
@@ -89,26 +147,27 @@ jobs:
             done
             git worktree remove --force ../t
           done | tee ../before.txt
-          cat ../before.txt >> "$GITHUB_STEP_SUMMARY"
-      - name: Run the full gate
-        working-directory: spinel
-        shell: bash
-        run: |
-          set -o pipefail
-          make -k -j"$(nproc)" gate 2>&1 | tee ../gate.log
-          grep -Fx 'gate: ALL GREEN' ../gate.log
-      - name: Summarize results
-        if: always()
-        run: |
-          test -f gate.log || exit 0
-          grep -E 'Tests:|Benchmarks:|run-scale:|rubyspec-gate\[|gate:|FAIL|Error [1-9]' gate.log > summary.txt || true
-          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-${{ matrix.fix }}-${{ github.run_attempt }}
+          name: ${{ env.FIX }}--${{ matrix.leg }}
           path: |
-            summary.txt
             before.txt
             gate.log
+            plan.txt
+            plan_check.awk
+            plan_check.sh
           retention-days: 14
+  verdict:
+    needs: gate
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v8
+        with: {path: logs}
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - run: ruby verdict.rb logs | tee -a "$GITHUB_STEP_SUMMARY"; exit "${PIPESTATUS[0]}"
+        shell: bash
