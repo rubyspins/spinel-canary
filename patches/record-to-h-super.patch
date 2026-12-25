@@ -1,0 +1,307 @@
+diff --git a/src/analyze.c b/src/analyze.c
+index aaf562b19..7e72275ea 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -57027,6 +57027,7 @@ static void an_phase_desugar_register(Compiler *c) {
+   AN_STEP_V("desugar_self_eval_block_args", desugar_self_eval_block_args(c));       /* instance_eval(&b) / K.class_eval(&b) in def self.m -> self.instance_eval(&b) */
+   desugar_class_reopen(c);               /* class Class / Class.class_eval -> a module */
+   AN_STEP_V("desugar_inline_struct_blocks", desugar_inline_struct_blocks(c));      /* Struct.new(:x) { .. } -> (__spinel_struct_1 = Struct.new(:x) { .. }) */
++  AN_STEP_V("desugar_record_to_h_super", desugar_record_to_h_super(c));            /* a record's to_h: super -> (block_given? ? super.to_h { |k, v| yield(k, v) } : super) */
+   lower_run(c, &lc, LW_BUILDER_BLOCK_PARAM);        /* ...whose block's |k| is the class too, now that a write holds it */
+   lower_run(c, &lc, LW_BODY_SINGLETON_CLASS_META);   /* Foo.singleton_class.attr_accessor :a -> class << Foo; attr_accessor :a; end */
+   AN_STEP_V("desugar_singleton_body_ivars", desugar_singleton_body_ivars(c));   /* class << self; @v = 1 -> a global of the singleton's */
+diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
+index e4a2b0ccb..2556f3035 100644
+--- a/src/analyze_desugar.c
++++ b/src/analyze_desugar.c
+@@ -51896,6 +51896,127 @@ int desugar_inline_struct_blocks(Compiler *c) {
+   return changed;
+ }
+ 
++/* ---- the caller's block at a bare super in a record's to_h ----
++ *
++ * Struct#to_h and Data#to_h run the block they are given, and a bare super
++ * hands on its caller's. The conversion a super is lowered to reads the
++ * members alone (BSUP_STRUCT_CONV), so a `super` or `super()` in the to_h of a
++ * record class becomes
++ *
++ *     (block_given? ? super.to_h { |k, v| yield(k, v) } : super)
++ *
++ * whose supers are marked record_conv: the member Hash, whatever block the
++ * method was given. Made only where the program may give a to_h a block, by
++ * its name, by a name the run decides or along `...`. A record with a mixin
++ * keeps its super, which may reach the module's to_h; so does a super in a
++ * block or a nested definition. */
++typedef struct { int ids[16]; int n; } RecordSupers;
++
++static NtWalkAction record_super_visit(const NodeTable *nt, int id, int depth, void *ud) {
++  RecordSupers *rs = ud;
++  NodeKind k = nt_kind(nt, id);
++  if (depth > 0 && (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_ClassNode ||
++                    k == NK_ModuleNode || k == NK_SingletonClassNode)) return NT_WALK_SKIP;
++  if (!nt_is_super_kind(k) || nt_ref(nt, id, "block") >= 0) return NT_WALK_CONTINUE;
++  int argc = 0, args = nt_ref(nt, id, "arguments");
++  if (args >= 0) nt_arr(nt, args, "arguments", &argc);
++  if (argc == 0 && rs->n < 16) rs->ids[rs->n++] = id;
++  return NT_WALK_CONTINUE;
++}
++
++static int to_h_may_get_block(const NodeTable *nt) {
++  for (int id = 0; id < nt->count; id++) {
++    NodeKind k = nt_kind(nt, id);
++    if (k == NK_ForwardingArgumentsNode) return 1;
++    if (k == NK_SymbolNode && sp_streq(nt_str(nt, id, "value"), "to_h")) return 1;
++    if (k == NK_StringNode && sp_streq(nt_str(nt, id, "content"), "to_h")) return 1;
++    if (k == NK_CallNode && nt_ref(nt, id, "block") >= 0) {
++      const char *nm = nt_str(nt, id, "name");
++      if (sp_streq(nm, "to_h") || sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send")) return 1;
++    }
++    if (nt_is_super_kind(k) && nt_ref(nt, id, "block") >= 0) return 1;
++  }
++  return 0;
++}
++
++static int record_conv_super(NodeTable *nt, int like) {
++  int s = fwd_new_node_like(nt, like, "SuperNode");
++  if (s >= 0) nt_node_set_int(nt, s, "record_conv", 1);
++  return s;
++}
++
++static int record_to_h_with_block(NodeTable *nt, int id) {
++  int with = record_conv_super(nt, id), without = record_conv_super(nt, id);
++  const char *names[2] = { "__record_k", "__record_v" };
++  int reqs[2], reads[2];
++  for (int i = 0; i < 2; i++) {
++    reqs[i] = fwd_new_node_like(nt, id, "RequiredParameterNode");
++    reads[i] = fwd_new_node_like(nt, id, "LocalVariableReadNode");
++    if (reqs[i] < 0 || reads[i] < 0) return 0;
++    nt_node_set_str(nt, reqs[i], "name", names[i]);
++    nt_node_set_str(nt, reads[i], "name", names[i]);
++    nt_node_set_int(nt, reads[i], "depth", 0);
++  }
++  int params = fwd_new_node_like(nt, id, "ParametersNode"), bparams = fwd_new_node_like(nt, id, "BlockParametersNode");
++  int yield = fwd_new_node_like(nt, id, "YieldNode"), blk = fwd_new_node_like(nt, id, "BlockNode");
++  int given = fwd_new_node_like(nt, id, "CallNode"), conv = fwd_new_node_like(nt, id, "CallNode");
++  int ifn = fwd_new_node_like(nt, id, "IfNode"), els = fwd_new_node_like(nt, id, "ElseNode");
++  if (with < 0 || without < 0 || params < 0 || bparams < 0 || yield < 0 || blk < 0 || given < 0 || conv < 0 ||
++      ifn < 0 || els < 0) return 0;
++  nt_node_set_arr(nt, params, "requireds", reqs, 2);
++  nt_node_set_ref(nt, bparams, "parameters", params);
++  nt_node_set_ref(nt, yield, "arguments", ast_args(nt, reads, 2));
++  nt_node_set_ref(nt, blk, "parameters", bparams);
++  nt_node_set_ref(nt, blk, "body", ast_stmts(nt, &yield, 1));
++  nt_node_set_str(nt, given, "name", "block_given?");
++  nt_node_set_str(nt, conv, "name", "to_h");
++  nt_node_set_ref(nt, conv, "receiver", with);
++  nt_node_set_ref(nt, conv, "block", blk);
++  nt_node_set_ref(nt, els, "statements", ast_stmts(nt, &without, 1));
++  nt_node_set_ref(nt, ifn, "predicate", given);
++  nt_node_set_ref(nt, ifn, "statements", ast_stmts(nt, &conv, 1));
++  nt_node_set_ref(nt, ifn, "subsequent", els);
++  int body = ast_stmts(nt, &ifn, 1);
++  nt_node_reset_keep_loc(nt, id, "ParenthesesNode");
++  nt_node_set_ref(nt, id, "body", body);
++  return 1;
++}
++
++int desugar_record_to_h_super(Compiler *c) {
++  NodeTable *nt = (NodeTable *)c->nt;
++  int n0 = nt->count, changed = 0, may = -1;
++  for (int id = 0; id < n0; id++) {
++    int body = -1;
++    NodeKind k = nt_kind(nt, id);
++    if (k == NK_CallNode && class_def_is_record_call(nt, id)) {
++      int blk = nt_ref(nt, id, "block");
++      if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode) body = nt_ref(nt, blk, "body");
++    }
++    else if (k == NK_ClassNode && class_def_is_record_call(nt, nt_ref(nt, id, "superclass")) &&
++             nt_ref(nt, nt_ref(nt, id, "superclass"), "block") < 0)
++      body = nt_ref(nt, id, "body");
++    if (body < 0 || nt_kind(nt, body) != NK_StatementsNode) continue;
++    int bn = 0, def = -1, mixes = 0;
++    const int *bv = nt_arr(nt, body, "body", &bn);
++    for (int i = 0; i < bn && !mixes; i++) {
++      int prepend;
++      const int *av;
++      mixes = mixin_stmt_args(nt, bv[i], &prepend, &av) >= 0;
++      int d = fwd_body_def(nt, bv[i]);
++      if (d >= 0 && nt_ref(nt, d, "receiver") < 0 && nt_ref(nt, d, "parameters") < 0 &&
++          sp_streq(nt_str(nt, d, "name"), "to_h")) def = d;
++    }
++    if (def < 0 || mixes) continue;
++    if (may < 0) may = to_h_may_get_block(nt);
++    if (!may) return changed;
++    RecordSupers rs = { .n = 0 };
++    nt_walk_preorder(nt, def, record_super_visit, &rs);
++    for (int i = 0; i < rs.n; i++) changed |= record_to_h_with_block(nt, rs.ids[i]);
++  }
++  if (changed) comp_grow_node_arrays(c);
++  return changed;
++}
++
+ /* ---- self in a `class << X` body ----
+  *
+  * Self in the body of `class << X` is X's singleton class, a class value of
+diff --git a/src/analyze_internal.h b/src/analyze_internal.h
+index 37eb816d3..6e9054b18 100644
+--- a/src/analyze_internal.h
++++ b/src/analyze_internal.h
+@@ -1824,6 +1824,7 @@ int desugar_dead_load_error_rescue(Compiler *c);
+ int desugar_readers_over_inherited_defs(Compiler *c);
+ int desugar_const_vis_word_locals(Compiler *c);
+ int desugar_inline_struct_blocks(Compiler *c);
++int desugar_record_to_h_super(Compiler *c);
+ int desugar_class_new_blocks(Compiler *c, HostStep *h);
+ int desugar_extend_enumerable(Compiler *c, HostStep *h);
+ int desugar_include_math_methods(Compiler *c, HostStep *h);
+diff --git a/src/call_plan.c b/src/call_plan.c
+index f2d624a06..8a9f590c2 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -3158,6 +3158,7 @@ static int cplan_struct_conv_super(Compiler *c, int id, const Scope *s, const ch
+              (!is_data && (sp_streq(uname, "to_a") || sp_streq(uname, "values")));
+   if (!conv || cplan_super_argc(c, id, s) != 0) return 0;
+   if (!super_forwards_caller_block(c, id)) return 0;
++  if (nt_int(c->nt, id, "record_conv", 0)) return 1;   /* the caller's block runs beside it (desugar_record_to_h_super) */
+   return !sp_streq(uname, "to_h") || struct_conv_to_h_taken(c, id, s->class_id);
+ }
+ 
+diff --git a/src/codegen.c b/src/codegen.c
+index d441fcdf0..6d08f93eb 100644
+--- a/src/codegen.c
++++ b/src/codegen.c
+@@ -23277,9 +23277,10 @@ static void emit_super_value(Compiler *c, int id, Buf *b) {
+      deconstruct or members: the builtin's conversion of the members */
+   if (barm == BSUP_STRUCT_CONV) {
+     int cid = s->class_id;
+-    char obj[96];
+-    snprintf(obj, sizeof obj, "%s%s", comp_ty_value_obj(c, ty_object(cid)) ? "&" : "", g_cg.self.self);
+-    emit_struct_conv(c, &c->classes[cid], comp_scope_def_name(c, s), obj, b);
++    char obj[300];
++    snprintf(obj, sizeof obj, "(sp_%s *)%s%s", c->classes[cid].c_name, comp_ty_value_obj(c, ty_object(cid)) ? "&" : "", g_cg.self.self);
++    /* (a to_h that yields is compiled under a name of its own) */
++    emit_struct_conv(c, &c->classes[cid], nt_int(c->nt, id, "record_conv", 0) ? "to_h" : comp_scope_def_name(c, s), obj, b);
+     return;
+   }
+   /* Struct#[], #[]= and #==: the arguments boxed, then the builtin's answer
+diff --git a/test/data_super_to_h_untyped_block.rb b/test/data_super_to_h_untyped_block.rb
+new file mode 100644
+index 000000000..3f57a7529
+--- /dev/null
++++ b/test/data_super_to_h_untyped_block.rb
+@@ -0,0 +1,21 @@
++# A to_h with a block on a value of unknown type may reach a Data's or a
++# Struct's own to_h. Its bare super answers the member Hash without a block and
++# runs the block it is given, whichever call it is.
++Match = Data.define(:field, :sense) do
++  def to_h = super.compact
++end
++
++Point = Struct.new(:x, :y) do
++  def to_h
++    h = super()
++    h.merge(z: 0)
++  end
++end
++
++def pick(n) = [Match.new(field: "gloss", sense: nil), Point.new(1, 2), { a: 1 }, [[:b, 2]]][n]
++
++4.times { |n| p pick(n).to_h }
++p pick(0).to_h { |k, v| [k.to_s, v] }
++p pick(1).to_h { |k, v| [k, v * 10] }
++p pick(2).to_h { |k, v| [v, k] }
++p [Match.new(field: "a", sense: 1), Point.new(3, 4)].map(&:to_h)
+diff --git a/test/data_super_to_h_untyped_block.rb.expected b/test/data_super_to_h_untyped_block.rb.expected
+new file mode 100644
+index 000000000..872c0a3a8
+--- /dev/null
++++ b/test/data_super_to_h_untyped_block.rb.expected
+@@ -0,0 +1,8 @@
++{field: "gloss"}
++{x: 1, y: 2, z: 0}
++{a: 1}
++{b: 2}
++{"field" => "gloss"}
++{x: 10, y: 20, z: 0}
++{1 => :a}
++[{field: "a", sense: 1}, {x: 3, y: 4, z: 0}]
+diff --git a/test/struct_super_conversions_alias_fwd_block.rb b/test/struct_super_conversions_alias_fwd_block.rb
+index 99ac15c5b..87b974a09 100644
+--- a/test/struct_super_conversions_alias_fwd_block.rb
++++ b/test/struct_super_conversions_alias_fwd_block.rb
+@@ -1,4 +1,3 @@
+-# spinel: not-cruby -- a block given to an alias of a `...` forwarder reaches Struct#to_h through the bare super, so the member conversion is not taken and the super raises NoMethodError as before, where CRuby answers {x: 2}; what matters is that the block is never dropped for a wrong answer
+ # An alias of a forwarding method hands the block given to its call on
+ # through `...` to to_h, though no call of the method's own name has one.
+ K = Struct.new(:x) do
+diff --git a/test/struct_super_conversions_alias_fwd_block.rb.expected b/test/struct_super_conversions_alias_fwd_block.rb.expected
+index 462b6e9b4..0e14428d7 100644
+--- a/test/struct_super_conversions_alias_fwd_block.rb.expected
++++ b/test/struct_super_conversions_alias_fwd_block.rb.expected
+@@ -1 +1 @@
+-NoMethodError: super: no superclass method 'to_h' for an instance of K
++{x: 2}
+diff --git a/test/struct_super_conversions_block.rb b/test/struct_super_conversions_block.rb
+index 22bdfeecc..bf2056ae7 100644
+--- a/test/struct_super_conversions_block.rb
++++ b/test/struct_super_conversions_block.rb
+@@ -1,7 +1,6 @@
+-# spinel: not-cruby -- a block can reach Struct#to_h through the bare super, so the member conversion is not taken and the super raises NoMethodError as before, where CRuby answers {x: 2}; what matters is that the block is never dropped for a wrong answer
+-# A subclass's to_h passes a block to super; the parent's bare super hands it
+-# on to Struct#to_h. Spinel does not take the member conversion for a to_h
+-# whose super a block can reach.
++# A block given to a Struct's own to_h reaches Struct#to_h through its bare
++# super, which runs the block: directly, from a subclass's super, by another
++# name, and along `...`.
+ class S < Struct.new(:x)
+   def to_h
+     super
+@@ -20,7 +19,6 @@ rescue NoMethodError => e
+   puts "NoMethodError: #{e.message}"
+ end
+ 
+-# A block given to the Struct's own to_h reaches Struct#to_h the same way.
+ U = Struct.new(:x) do
+   def to_h
+     super
+diff --git a/test/struct_super_conversions_block.rb.expected b/test/struct_super_conversions_block.rb.expected
+index 40b6a6d93..011e160c8 100644
+--- a/test/struct_super_conversions_block.rb.expected
++++ b/test/struct_super_conversions_block.rb.expected
+@@ -1,10 +1,10 @@
+-NoMethodError: super: no superclass method 'to_h' for an instance of S
+-NoMethodError: super: no superclass method 'to_h' for an instance of U
+-NoMethodError: super: no superclass method 'to_h' for an instance of V
+-NoMethodError: super: no superclass method 'to_h' for an instance of V
+-NoMethodError: super: no superclass method 'to_h' for an instance of V
+-NoMethodError: super: no superclass method 'to_h' for an instance of V
+-NoMethodError: super: no superclass method 'to_h' for an instance of F
+-NoMethodError: super: no superclass method 'to_h' for an instance of F
+-NoMethodError: super: no superclass method 'to_h' for an instance of F
+-NoMethodError: super: no superclass method 'to_h' for an instance of H
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
++{x: 2}
+diff --git a/test/struct_super_conversions_method_fwd_block.rb b/test/struct_super_conversions_method_fwd_block.rb
+index 34685cb55..d218e1a43 100644
+--- a/test/struct_super_conversions_method_fwd_block.rb
++++ b/test/struct_super_conversions_method_fwd_block.rb
+@@ -1,4 +1,3 @@
+-# spinel: not-cruby -- a block given to a Method of a `...` forwarder reaches Struct#to_h through the bare super, so the member conversion is not taken and the super raises NoMethodError as before, where CRuby answers {x: 2}; what matters is that the block is never dropped for a wrong answer
+ # A Method of a forwarding method hands the block given to its call on
+ # through `...` to to_h, though no call of the method's own name has one.
+ K = Struct.new(:x) do
+diff --git a/test/struct_super_conversions_method_fwd_block.rb.expected b/test/struct_super_conversions_method_fwd_block.rb.expected
+index 462b6e9b4..0e14428d7 100644
+--- a/test/struct_super_conversions_method_fwd_block.rb.expected
++++ b/test/struct_super_conversions_method_fwd_block.rb.expected
+@@ -1 +1 @@
+-NoMethodError: super: no superclass method 'to_h' for an instance of K
++{x: 2}

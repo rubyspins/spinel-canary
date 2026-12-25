@@ -1,7 +1,7 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1225]
+    branches: [ci/upstream-gates-1225-2]
 permissions:
   contents: read
 env:
@@ -16,8 +16,16 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - unmodified
-          - net-http-uri-types
+          - file-read-length-list
+          - op-assign-boxed-array
+          - record-to-h-super
+          - env-default-widened
+          - dropped-answers
+          - store-keywords-hash
+          - method-missing-handle
+          - enum-block-private-self
+          - instance-exec-object-method
+          - bound-method-block-self
     env:
       FIX: ${{ matrix.fix }}
     steps:
@@ -57,13 +65,19 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
           make deps
-      - name: Show the types of an unrelated class
+      - name: Build and run the new tests
         working-directory: spinel
         run: |
+          ulimit -s 65520 || true
           make -j"$(nproc)" all > ../build0.log 2>&1 || { tail -30 ../build0.log; exit 1; }
-          printf '%s\n' 'require "net/http"' 'class Point' '  def initialize(x, y) = (@x = x; @y = y)' '  def dist = @x * @x + @y * @y' 'end' 'p Point.new(3, 4).dist, URI.parse("http://a.b/c").host' > ../point.rb
-          bin/spinel ../point.rb -c -o ../point.c; grep -nE 'struct sp_Point|Point_(initialize|new|dist)' ../point.c | head -12 | tee -a "$GITHUB_STEP_SUMMARY"
-          grep -A6 -E 'struct sp_Point(_s)? *\{' ../point.c | head -10 | tee -a "$GITHUB_STEP_SUMMARY"
+          bad=0
+          for t in $(git diff --cached --name-only -- test packages | grep '\.rb$'); do
+            test -f "$t.expected" || continue
+            if ! bin/spinel "$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile: $t"; tail -5 ../cc.log; bad=1
+            elif timeout 60 ../exe 2>../err | diff - "$t.expected"; then echo "passes: $t"
+            else echo "wrong answer: $t"; head -5 ../err; bad=1; fi
+          done
+          exit $bad
       - name: Run the new tests on the unmodified compiler
         if: matrix.fix == 'unmodified'
         working-directory: spinel

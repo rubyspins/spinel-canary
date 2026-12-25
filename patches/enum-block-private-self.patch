@@ -1,0 +1,163 @@
+diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
+index e4a2b0ccb..a34113ce8 100644
+--- a/src/analyze_desugar.c
++++ b/src/analyze_desugar.c
+@@ -6450,7 +6450,7 @@ int desugar_reopen_implicit_self(Compiler *c) {
+     const char *nm = nt_str(nt, id, "name");
+     /* (a call the compiler made, a reason row of the method_missing split's among them, reaches no method of self's:
+        its row answers it) */
+-    if (!nm || reopen_kernel_name(nm) || cplan_builtin_call(c, id)) continue;
++    if (!nm || reopen_kernel_name(nm) || is_codegen_intrinsic_name(nm) || cplan_builtin_call(c, id)) continue;
+     if (id >= c->node_cap) continue;
+     Scope *sc = comp_scope_of(c, id);
+     if (!sc || !sc->name || sc->is_cmethod || sc->class_id < 0 || sc->class_id >= c->nclasses) continue;
+@@ -42930,6 +42930,8 @@ static int desugar_builtin_enum_calls_held(Compiler *c) {
+       if (w < 0 || own < 0 || ownr < 0 || genr < 0 || gen < 0 || ifn < 0 || ts < 0 || es < 0 || eln < 0 || body < 0) goto done;
+       nt_node_set_str(nt, w, "name", rn); nt_node_set_int(nt, w, "depth", 0);
+       nt_node_set_ref(nt, w, "value", recv);
++      /* a call on self, held in the local now, reaches a private method as before */
++      if (an_call_vis_exempt(nt, id, recv)) nt_set_ignore_visibility(nt, own, 1);
+       nt_node_set_str(nt, ownr, "name", rn); nt_node_set_int(nt, ownr, "depth", 0);
+       nt_node_set_str(nt, genr, "name", rn); nt_node_set_int(nt, genr, "depth", 0);
+       /* the class test, one is_a? per defining class, or-ed; a safe
+diff --git a/src/builtin_names.c b/src/builtin_names.c
+index 19450f1b5..f8dcd894b 100644
+--- a/src/builtin_names.c
++++ b/src/builtin_names.c
+@@ -215,7 +215,8 @@ static void bn_trait_init(void) {
+     "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method", "attr",
+     "attr_accessor", "attr_reader", "attr_writer");
+   BN_ADD(BN_CODEGEN_INTRINSIC_NAME,
+-    "__exc_class", "__rself_bound", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs",
++    "__exc_class", "__rself_bound", "__cext_share_new_array", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step",
++    "__enum_pairs", "__enum_item",
+     "__enum_count_int", "__enum_named", "__enum_sizeless", "__enum_each_answer",
+     "__enum_as_call");
+   BN_ADD(BN_CLASS_ONLY_METHOD, "new", "allocate", "attached_object", "subclasses", "superclass");
+diff --git a/test/sqlite3_block_self_calls.rb b/test/sqlite3_block_self_calls.rb
+new file mode 100644
+index 000000000..bf0322822
+--- /dev/null
++++ b/test/sqlite3_block_self_calls.rb
+@@ -0,0 +1,53 @@
++require "sqlite3"
++
++# A bare call in a block handed to a gem's method is a call on self: a private
++# method answers it, under a name of Enumerable's as well.
++class Store
++  def initialize(db) = @db = db
++  def write(&) = @db.transaction(&)
++end
++
++class Shelf
++  def initialize(store)
++    @store = store
++    @rows = { "a" => 1 }
++  end
++
++  def later(id)
++    @store.write do
++      row = find(id)
++      puts row
++    end
++  end
++
++  private
++
++  def find(id) = "row #{@rows[id]}"
++end
++
++db = SQLite3::Database.new(":memory:")
++Shelf.new(Store.new(db)).later("a")
++begin
++  Shelf.new(Store.new(db)).find("a")
++rescue NoMethodError => e
++  puts e.message
++end
++
++# A fresh Array that may reach the extension: what the compiler writes to hand
++# it over is no call for a method_missing.
++class Object
++  def pair(left, right) = [left.to_s, right.to_s].compact
++end
++
++class Hook
++  def method_missing(name, *args)
++    puts "missing #{name}"
++    args
++  end
++
++  def respond_to_missing?(_name, _all = false) = true
++end
++
++p db.execute("SELECT ?, ?", 1.pair("a", "b"))
++p Hook.new.pair("a", "b")
++p Hook.new.other(1)
+diff --git a/test/sqlite3_block_self_calls.rb.expected b/test/sqlite3_block_self_calls.rb.expected
+new file mode 100644
+index 000000000..e5486b9bc
+--- /dev/null
++++ b/test/sqlite3_block_self_calls.rb.expected
+@@ -0,0 +1,6 @@
++row 1
++private method 'find' called for an instance of Shelf
++[["a", "b"]]
++["a", "b"]
++missing other
++[1]
+diff --git a/test/sqlite3_take_while_method_missing.rb b/test/sqlite3_take_while_method_missing.rb
+new file mode 100644
+index 000000000..552129cd0
+--- /dev/null
++++ b/test/sqlite3_take_while_method_missing.rb
+@@ -0,0 +1,39 @@
++require "sqlite3"
++
++# take_while with two block parameters, in a block that instance_exec runs later
++# on an object with a method_missing, beside a C extension: the step the compiler
++# takes the element with is no call for the method_missing.
++class Example
++  def method_missing(name, *args)
++    puts "missing #{name} #{args.size}"
++    args.size
++  end
++
++  def respond_to_missing?(_name, _all = false) = true
++end
++
++class Rows
++  def initialize(db) = @db = db
++
++  def each(&block)
++    @db.each_row(nil, &block)
++  end
++end
++
++class Source
++  def each_row(_sql)
++    yield [1, 2]
++  end
++end
++
++BLOCKS = []
++
++def it(&block)
++  BLOCKS << block
++end
++
++it { p [1, 2].zip([1, 3]).take_while { |one, other| one == other } }
++it { p [[1, 1], [2, 3], [4, 4]].drop_while { |one, other| one == other } }
++it { p unknown(1) }
++BLOCKS.each { |block| Example.new.instance_exec(&block) }
++Rows.new(Source.new).each { |row| p row }
+diff --git a/test/sqlite3_take_while_method_missing.rb.expected b/test/sqlite3_take_while_method_missing.rb.expected
+new file mode 100644
+index 000000000..0ca0d82bf
+--- /dev/null
++++ b/test/sqlite3_take_while_method_missing.rb.expected
+@@ -0,0 +1,5 @@
++[[1, 1]]
++[[2, 3], [4, 4]]
++missing unknown 1
++1
++[1, 2]
