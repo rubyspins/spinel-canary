@@ -1,0 +1,649 @@
+diff --git a/builtins/random_draws.rb b/builtins/random_draws.rb
+new file mode 100644
+index 0000000000..d64e83a0d1
+--- /dev/null
++++ b/builtins/random_draws.rb
+@@ -0,0 +1,20 @@
++# The `random:` of Array#sample, #shuffle and #shuffle!, spliced by the parser
++# for a program that passes one. CRuby draws each index from the generator's
++# own `rand(limit)` when it is no Random: a class's, or a module's such as
++# SecureRandom. The analysis wraps the keyword's value in this method
++# (desugar_random_draws) in a program that has a `rand` of its own, and the
++# runtime asks the Proc for each index. A Random is handed on as it is.
++def __sp_random_draws(generator)
++  return generator if generator.is_a?(Random)
++
++  lambda do |limit|
++    drawn = generator.rand(limit)
++    raise TypeError, "no implicit conversion of nil into Integer" if drawn.nil?
++
++    index = drawn.to_int
++    raise RangeError, "random number too small #{index}" if index < 0
++    raise RangeError, "random number too big #{index}" if index >= limit
++
++    index
++  end
++end
+diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
+index 9b4e4a63a7..771d2050d4 100644
+--- a/lib/sp_poly_cold.c
++++ b/lib/sp_poly_cold.c
+@@ -16429,6 +16429,26 @@ static inline sp_int sp_sample_rand_below(sp_Random *g, sp_int bound) {
+   return g ? sp_Random_rand_int(g, bound) : sp_krand_below(bound);
+ }
+ 
++/* sample(n, random: g) of a program's own generator, up to 10 elements: every
++   index is drawn first, then each takes the element that many places into
++   what is left, as CRuby does, so the same draws pick the same elements. */
++#define SP_SAMPLE_DRAWN_MAX 10
++static sp_RbVal sp_poly_sample_drawn(sp_RbVal v, sp_int k, sp_int len, sp_Random *g) {
++  sp_int idx[SP_SAMPLE_DRAWN_MAX], sorted[SP_SAMPLE_DRAWN_MAX];
++  for (sp_int i = 0; i < k; i++) idx[i] = sp_Random_rand_int(g, len - i);
++  for (sp_int i = 0; i < k; i++) {
++    sp_int at = idx[i], j = 0;
++    for (; j < i && at >= sorted[j]; j++) at++;
++    memmove(&sorted[j + 1], &sorted[j], sizeof(sorted[0]) * (size_t)(i - j));
++    sorted[j] = idx[i] = at;
++  }
++  sp_PolyArray *r = sp_PolyArray_new();
++  SP_GC_ROOT(r);
++  /* (rand may have shortened the receiver: a place past its end is nil) */
++  for (sp_int i = 0; i < k; i++) sp_PolyArray_push(r, sp_poly_arr_get(v, idx[i]));
++  return sp_box_poly_array(r);
++}
++
+ sp_RbVal sp_poly_sample_n_core(sp_RbVal v, sp_int k, sp_Random *g) { v = sp_arr_res(v);
+   if (k < 0) sp_raise_cls("ArgumentError", "negative sample number");
+   SP_GC_ROOT_RBVAL(v);
+@@ -16438,6 +16458,7 @@ sp_RbVal sp_poly_sample_n_core(sp_RbVal v, sp_int k, sp_Random *g) { v = sp_arr_
+   sp_int len = sp_poly_arr_len(v);
+   if (k > len) k = len;
+   if (k == 0 || len == 0) return sp_box_poly_array(sp_PolyArray_new());
++  if (g && g->draw && k <= SP_SAMPLE_DRAWN_MAX) return sp_poly_sample_drawn(v, k, len, g);
+   if (k == 1) {
+     sp_PolyArray *r = sp_PolyArray_new();
+     len = sp_poly_arr_len(v);
+@@ -16459,7 +16480,8 @@ sp_RbVal sp_poly_sample_n_core(sp_RbVal v, sp_int k, sp_Random *g) { v = sp_arr_
+     r->len = 2;
+     return sp_box_poly_array(r);
+   }
+-  if (k <= len / 3) {
++  /* (a program's generator runs Ruby: only the copy below keeps what it holds) */
++  if (!(g && g->draw) && k <= len / 3) {
+     /* O(k) sparse Fisher-Yates (virtual swap map): exact uniform distribution,
+        exact k RNG draws, zero full-array copy, bit-exact with partial FY. */
+     sp_PolyArray *r = sp_PolyArray_new_cap(k); SP_GC_ROOT(r);
+@@ -25901,6 +25923,19 @@ sp_Random *sp_poly_random_recv(sp_RbVal v, const char *name) {
+   return NULL;
+ }
+ 
++/* The `random:` builtins/random_draws.rb answers: a Random, or the Proc that
++   asks the program's generator for one index below n. */
++static sp_int sp_random_drawn_by(void *by, sp_int n) {
++  sp_int args[16] = {n};
++  _sp_proc_poly_args[0] = sp_box_int(n);
++  return sp_poly_to_i(sp_poly_callable_call(sp_box_proc((sp_Proc *)by), 1, args));
++}
++sp_Random *sp_poly_random_draws(sp_RbVal v, const char *name) {
++  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_PROC && v.v.p)
++    return sp_Random_new_drawn(sp_random_drawn_by, v.v.p);
++  return sp_poly_random_recv(v, name);
++}
++
+ sp_float sp_frange_step_count(sp_FloatRange r, sp_float unit) {
+   if (r.omitted & SP_FRANGE_NO_BEGIN) sp_raise_cls("ArgumentError", "#step iteration for beginless ranges is meaningless");
+   if (unit == 0.0) sp_raise_cls("ArgumentError", "step can't be 0");
+diff --git a/lib/sp_random.c b/lib/sp_random.c
+index 1e42993d9d..7bbe4b3a78 100644
+--- a/lib/sp_random.c
++++ b/lib/sp_random.c
+@@ -172,6 +172,17 @@ sp_Random *sp_Random_new(sp_int seed) {
+   r->seed = seed;
+   return r;
+ }
++/* A generator whose every index is draw(by, n); `by` is a heap object it keeps. */
++static void sp_random_drawn_scan(void *p) { sp_gc_mark(((sp_Random *)p)->by); }
++sp_Random *sp_Random_new_drawn(sp_int (*draw)(void *by, sp_int n), void *by) {
++  SP_GC_ROOT(by);
++  sp_Random *r = (sp_Random *)sp_gc_alloc(sizeof(sp_Random), NULL, sp_random_drawn_scan);
++  r->state = 0;
++  r->seed = 0;
++  r->draw = draw;
++  r->by = by;
++  return r;
++}
+ /* Random#dup / #clone: a distinct generator that continues from the same state. */
+ sp_Random *sp_Random_dup(sp_Random *r) {
+   if (!r) return NULL;   /* nil.dup is nil */
+@@ -254,6 +265,7 @@ sp_int sp_Random_rand_range(sp_Random *r, sp_Range rg) {SP_GC_ROOT(r);
+ sp_int sp_Random_rand_int(sp_Random *r, sp_int n) {SP_GC_ROOT(r);
+   if (n <= 0) sp_raise_cls("ArgumentError", sp_sprintf("invalid argument - %lld", (long long)n));
+   if (!r) return 0;
++  if (r->draw) return r->draw(r->by, n);
+   return (sp_int)sp_random_below_u64(r, (uint64_t)n);
+ }
+ sp_float sp_Random_rand_float(sp_Random *r) {SP_GC_ROOT(r);
+diff --git a/lib/sp_random.h b/lib/sp_random.h
+index 516eab4b3b..f6e9261411 100644
+--- a/lib/sp_random.h
++++ b/lib/sp_random.h
+@@ -24,7 +24,15 @@ sp_float sp_krand_float(void);           /* uniform [0, 1) */
+    the Ruby spec -- but each Random object keeps its own reproducible
+    stream from its seed. The default instance is a window onto the shared
+    Kernel stream, so srand() governs it too. */
+-typedef struct { uint64_t state; sp_int seed; } sp_Random;
++typedef struct {
++  uint64_t state;
++  sp_int seed;
++  /* a generator of the program's (`sample(random: g)`): each index is what
++     draw(by, n) answers, and state is not used. NULL for a Random. */
++  sp_int (*draw)(void *by, sp_int n);
++  void *by;
++} sp_Random;
++sp_Random *sp_Random_new_drawn(sp_int (*draw)(void *by, sp_int n), void *by);
+ /* The default instance is private to sp_random.c: it is a guarded static
+    there (see the comment on its box) and is reached only through
+    sp_random_default_get below. */
+diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
+index ef3771299b..294ee88366 100644
+--- a/lib/spinel_rt.h
++++ b/lib/spinel_rt.h
+@@ -4636,6 +4636,7 @@ static SP_O0_INLINE SP_UNUSED sp_int sp_io_whence(sp_RbVal v) {
+    class itself answers each of these names (rand, bytes, seed) from its
+    default generator, as `Random.bytes(n)` written on the constant does. */
+ sp_Random *sp_poly_random_recv(sp_RbVal v, const char *name);
++sp_Random *sp_poly_random_draws(sp_RbVal v, const char *name);
+ /* The doubles in the order of their values, as int64 keys (CRuby's
+    double_as_int64 / int64_as_double_to_num for Range#bsearch): a key one
+    up is the next double up, and -Infinity / +Infinity are keys too. */
+diff --git a/src/analyze.c b/src/analyze.c
+index c436138149..d9a635d78c 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -20733,6 +20733,91 @@ int desugar_kernel_gem_at(Compiler *c, LowerCtx *lc, int id) {
+   return 1;
+ }
+ 
++/* sample(random: g) -> sample(random: __sp_random_draws(g)), builtins/random_draws.rb: a g that is no Random is
++   asked for each index by its own `rand`, where the global generator drew. Only in a program with a `rand` of its
++   own (a def of the name, which SecureRandom's file has, or the name as a Symbol, which define_method takes). Where
++   the program defines a method of the call's name, whose keyword is its own, the call waits for its receiver's type
++   (desugar_random_draws_typed). */
++enum { RD_NONE, RD_ALL, RD_TYPED };
++static int random_draws_scope(const NodeTable *nt, int n0) {
++  const LowerRow *row = lower_row_of(LR_RANDOM_DRAWS);
++  int helper = 0, rand = 0, own = 0;
++  for (int id = 0; id < n0; id++) {
++    NodeKind k = nt_kind(nt, id);
++    const char *n = k == NK_DefNode ? nt_str(nt, id, "name") : k == NK_SymbolNode ? nt_str(nt, id, "value") : NULL;
++    if (!n) continue;
++    if (k == NK_DefNode && sp_streq(n, row->target)) helper = 1;
++    if (sp_streq(n, "rand")) rand = 1;
++    if (lower_row_named(LR_RANDOM_DRAWS, n)) own = 1;
++  }
++  return !helper || !rand ? RD_NONE : own ? RD_TYPED : RD_ALL;
++}
++int desugar_random_draws_gate(Compiler *c, LowerCtx *lc) {
++  int scope = random_draws_scope(c->nt, lc->n0);
++  c->an.random_draws_typed = scope == RD_TYPED;
++  return scope == RD_ALL;
++}
++/* The `random:` pair such a call passes, or -1: the keyword alone, whose value is not written as a Random. */
++static int random_draws_pair(const NodeTable *nt, int id) {
++  const LowerRow *r = lower_row_nt(nt, id, LR_RANDOM_DRAWS);
++  if (!r) return -1;
++  int argc = 0, n = 0;
++  const int *argv = nt_call_args(nt, id, &argc);
++  int kw = argv[argc - 1];
++  if (nt_kind(nt, kw) != NK_KeywordHashNode) return -1;
++  const int *pairs = nt_arr(nt, kw, "elements", &n);
++  if (n != 1 || nt_kind(nt, pairs[0]) != NK_AssocNode) return -1;
++  int key = nt_ref(nt, pairs[0], "key"), value = nt_ref(nt, pairs[0], "value");
++  const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
++  if (!kn || !sp_streq(kn, "random") || value < 0) return -1;
++  NodeKind vk = nt_kind(nt, value);
++  int made = vk == NK_CallNode ? nt_ref(nt, value, "receiver") : value;
++  const char *vn = vk == NK_CallNode ? nt_str(nt, value, "name") : NULL;
++  if (vn && sp_streq(vn, r->target)) return -1;
++  if (made >= 0 && nt_kind(nt, made) == NK_ConstantReadNode && sp_streq(nt_str(nt, made, "name"), "Random") &&
++      (vk != NK_CallNode || (vn && sp_streq(vn, "new")))) return -1;
++  return pairs[0];
++}
++int desugar_random_draws_left(Compiler *c, LowerCtx *lc, int id) {
++  return random_draws_pair(c->nt, id) >= 0;
++}
++int desugar_random_draws_at(Compiler *c, LowerCtx *lc, int id) {
++  NodeTable *nt = (NodeTable *)c->nt;
++  int pair = random_draws_pair(nt, id);
++  if (pair < 0) return 0;
++  int value = nt_ref(nt, pair, "value");
++  int args = nt_new_node(nt, "ArgumentsNode"), call = nt_new_node(nt, "CallNode");
++  if (args < 0 || call < 0) return 0;
++  nt_node_set_arr(nt, args, "arguments", &value, 1);
++  nt_node_set_str(nt, call, "name", lower_row_of(LR_RANDOM_DRAWS)->target);
++  nt_node_set_ref(nt, call, "receiver", -1);
++  nt_node_set_ref(nt, call, "arguments", args);
++  nt_node_set_int(nt, call, "node_line", nt_int(nt, id, "node_line", 0));
++  nt_node_set_int(nt, call, "node_file", nt_int(nt, id, "node_file", 0));
++  nt_node_set_ref(nt, pair, "value", call);
++  return 1;
++}
++
++/* The same for a program with a `sample` or a `shuffle` of its own: a call on an Array, once its type is known.
++   (An Array's own reopen keeps its keyword.) */
++int desugar_random_draws_typed(Compiler *c) {
++  if (!c->an.random_draws_typed) return 0;
++  NodeTable *nt = (NodeTable *)c->nt;
++  int changed = 0, ary = comp_builtin_class_named(c, "Array");
++  for (int id = 0, n0 = nt->count; id < n0; id++) {
++    if (nt_kind(nt, id) != NK_CallNode || random_draws_pair(nt, id) < 0) continue;
++    int recv = nt_ref(nt, id, "receiver");
++    if (recv < 0 || !ty_is_array(infer_type(c, recv))) continue;
++    if (ary >= 0 && comp_method_in_chain(c, ary, nt_str(nt, id, "name"), NULL) >= 0) continue;
++    int base = nt->count;
++    int sc = c->nscope[id];
++    if (!desugar_random_draws_at(c, NULL, id)) continue;
++    comp_stamp_new_scope(c, base, sc);
++    changed = 1;
++  }
++  return changed;
++}
++
+ /* The call __sp_gem_of_feature("x") for the require `ld`, or -1 where `ld` is no require of a named feature. */
+ static int gem_activation_of(NodeTable *nt, int ld) {
+   const char *how = nt_kind(nt, ld) == NK_LoadNode ? nt_str(nt, ld, "method") : NULL;
+@@ -57938,6 +58023,7 @@ static void an_phase_desugar_register(Compiler *c) {
+   lower_run(c, &lc, LW_MARSHAL_RESTORE);            /* Marshal.restore -> Marshal.load */
+   lower_run(c, &lc, LW_SOCKET_OPEN);                /* TCPSocket.open(h, p) -> TCPSocket.new(h, p) */
+   lower_run(c, &lc, LW_SYSTEM_OPTIONS);             /* system(..., out:) -> spawn + wait */
++  lower_run(c, &lc, LW_RANDOM_DRAWS);               /* sample(random: g) -> builtins/random_draws.rb */
+   lower_run(c, &lc, LW_KERNEL_GEM);                 /* gem "name" -> builtins/kernel_gem.rb */
+   desugar_gem_requires(c);
+   lower_run(c, &lc, LW_BACKTRACE_LOCATIONS);        /* e.backtrace_locations -> __sp_backtrace_locations(e) */
+@@ -60421,6 +60507,7 @@ static void an_fixpoint_pf_rounds(Compiler *c, int optimistic) {
+          widest hash the way any yielding method's does */
+       AN_PASS_V("mark_empty_literal_args", mark_empty_literal_args(c));
+     }
++    ch |= AN_PASS("desugar_random_draws_typed", desugar_random_draws_typed(c));   /* ary.sample(random: g), the program having a sample */
+     ch |= AN_PASS("desugar_ewi_block_answer", desugar_ewi_block_answer(c));           /* an each of the program's reads the block's answer */
+     ch |= AN_PASS("desugar_builtin_scalar_calls", desugar_builtin_scalar_calls(c));     /* recv.m(a) -> __int_m(recv, a) etc */
+     ch |= AN_PASS("narrow_empty_array_args_by_yield", narrow_empty_array_args_by_yield(c)); /* f([]) { |m| m << 1 }: the [] is an int array */
+diff --git a/src/analyze_internal.h b/src/analyze_internal.h
+index cae0880d80..c40fb55340 100644
+--- a/src/analyze_internal.h
++++ b/src/analyze_internal.h
+@@ -1176,6 +1176,7 @@ int desugar_builtin_enum_calls(Compiler *c);
+ int an_builtin_root_enum_each(Compiler *c, int ci, const char *name);
+ int desugar_builtin_scalar_defs(Compiler *c);
+ int desugar_builtin_scalar_calls(Compiler *c);
++int desugar_random_draws_typed(Compiler *c);
+ int revert_widened_builtin_scalar_calls(Compiler *c);
+ /* Block iterator the nested-table narrow pass keeps. each / map / zip stay
+    on the typed emitter. each_with_index / reduce / inject are rewritten
+@@ -1320,7 +1321,7 @@ int ct_value_discarded(const NodeTable *nt, const int *parent, int id);   /* not
+ 
+ /* the rows, in the order the stage runs them */
+ enum {
+-  LW_DEFINE_METHOD_ZSUPER, LW_SEQ_OPERAND, LW_CONST_PICKED_VALUE, LW_SYM_PROC_BLOCK, LW_FWD_SUPER_TO_REST, LW_FORWARDABLE_DELEGATORS, LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_UNDEF_RESCUED, LW_CONST_LOCAL_MIXIN, LW_CONST_SET_WRITE, LW_TOP_CONST_PATH_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_KERNEL_GEM, LW_BACKTRACE_LOCATIONS, LW_IO_POPEN_BLOCK,
++  LW_DEFINE_METHOD_ZSUPER, LW_SEQ_OPERAND, LW_CONST_PICKED_VALUE, LW_SYM_PROC_BLOCK, LW_FWD_SUPER_TO_REST, LW_FORWARDABLE_DELEGATORS, LW_NIL_BLOCK_ARG, LW_GUARDED_INCLUDE, LW_UNDEF_RESCUED, LW_CONST_LOCAL_MIXIN, LW_CONST_SET_WRITE, LW_TOP_CONST_PATH_WRITE, LW_THREAD_START, LW_MARSHAL_RESTORE, LW_SOCKET_OPEN, LW_SYSTEM_OPTIONS, LW_KERNEL_GEM, LW_RANDOM_DRAWS, LW_BACKTRACE_LOCATIONS, LW_IO_POPEN_BLOCK,
+   LW_USER_BACKTICK, LW_LITERAL_UNDEF_METHOD, LW_EXPLICIT_INITIALIZE_CALLS, LW_NOARG_DISPLAY_WRAPPERS, LW_BIND_ATTR_HELPERS,
+   LW_PAREN_BLOCK_ARG, LW_PAREN_OPERANDS, LW_OWN_METHODS_LIST, LW_SEND_CLASS_MAKERS, LW_CLASS_VALUE_RECORD_BUILDERS, LW_BODY_SEND_DECL, LW_BODY_MIXIN_EACH, LW_BODY_CLASS_EXEC_ARGS, LW_BUILTIN_REOPEN_SELF_CALLS, LW_RESCUE_NONLOCAL_REF, LW_BUILTIN_IVARS, LW_SELF_SUPERCLASS, LW_STRUCT_SUBCLASS_NEW_WRITE,
+   LW_REFUSE_SUPERCLASS_EXPRS, LW_RESCUE_BLOCK_BODIES, LW_BIND_MEMBER_HELPERS,
+@@ -1467,12 +1468,13 @@ int desugar_builtin_ivars_def(Compiler *c, const char *cn, int d);
+ LowerGate desugar_guarded_include_gate;
+ LowerGate desugar_undef_rescued_gate;
+ LowerGate desugar_thread_start_gate, desugar_marshal_restore_gate, desugar_socket_open_gate;   /* analyze.c */
+-LowerGate desugar_kernel_gem_gate, desugar_system_options_gate, desugar_io_popen_block_gate, desugar_backtrace_locations_gate;
++LowerGate desugar_kernel_gem_gate, desugar_random_draws_gate, desugar_system_options_gate, desugar_io_popen_block_gate, desugar_backtrace_locations_gate;
+ LowerFn desugar_thread_start_at, desugar_thread_start_left;
+ LowerFn desugar_marshal_restore_at, desugar_marshal_restore_left;
+ LowerFn desugar_socket_open_at, desugar_socket_open_left;
+ LowerFn desugar_system_options_at, desugar_system_options_left;
+ LowerFn desugar_kernel_gem_at, desugar_kernel_gem_left;
++LowerFn desugar_random_draws_at, desugar_random_draws_left;
+ LowerFn desugar_backtrace_locations_at, desugar_backtrace_locations_left;
+ LowerFn desugar_io_popen_block_at, desugar_io_popen_block_left;
+ LowerGate desugar_builtin_kwsplat_gate;
+diff --git a/src/analyze_lower.c b/src/analyze_lower.c
+index 1f28c9e30e..e14fb1b3f5 100644
+--- a/src/analyze_lower.c
++++ b/src/analyze_lower.c
+@@ -115,6 +115,8 @@ static const Lowering lowerings[LW__COUNT] = {
+     desugar_system_options_at, desugar_system_options_left, "`system(cmd, out: ..)`", desugar_system_options_gate },
+   [LW_KERNEL_GEM] = { "desugar_kernel_gem", 0, { NK_CallNode },
+     desugar_kernel_gem_at, desugar_kernel_gem_left, "`gem \"name\"`", desugar_kernel_gem_gate },
++  [LW_RANDOM_DRAWS] = { "desugar_random_draws", 0, { NK_CallNode },
++    desugar_random_draws_at, desugar_random_draws_left, "`sample(random: g)` and `shuffle(random: g)`", desugar_random_draws_gate },
+   [LW_BACKTRACE_LOCATIONS] = { "desugar_backtrace_locations", 0, { NK_CallNode },
+     desugar_backtrace_locations_at, desugar_backtrace_locations_left, "`e.backtrace_locations`", desugar_backtrace_locations_gate },
+   [LW_IO_POPEN_BLOCK] = { "desugar_io_popen_block", 0, { NK_CallNode },
+diff --git a/src/boot_tables.inc b/src/boot_tables.inc
+index 0dc0b8f956..83644d6f16 100644
+--- a/src/boot_tables.inc
++++ b/src/boot_tables.inc
+@@ -81,6 +81,9 @@ static const char *const sp_gen_boot_builtins_process_fork[] = {
+ static const char *const sp_gen_boot_builtins_queue[] = {
+   "u:Queue", "u:SizedQueue", "u:Thread::Queue", "u:Thread::SizedQueue"
+ };
++static const char *const sp_gen_boot_builtins_random_draws[] = {
++  "l:__sp_random_draws"
++};
+ static const char *const sp_gen_boot_builtins_rbconfig[] = {
+   "c:RbConfig"
+ };
+@@ -144,6 +147,7 @@ static const SpBootEntryTable sp_gen_boot_tables[] = {
+   { "builtins/process_detach", sp_gen_boot_builtins_process_detach, 3 },
+   { "builtins/process_fork", sp_gen_boot_builtins_process_fork, 2 },
+   { "builtins/queue", sp_gen_boot_builtins_queue, 4 },
++  { "builtins/random_draws", sp_gen_boot_builtins_random_draws, 1 },
+   { "builtins/rbconfig", sp_gen_boot_builtins_rbconfig, 1 },
+   { "builtins/ruby_module", sp_gen_boot_builtins_ruby_module, 1 },
+   { "builtins/socket_ifaddr", sp_gen_boot_builtins_socket_ifaddr, 2 },
+diff --git a/src/builtin_names.c b/src/builtin_names.c
+index 90644c3687..f70389fbec 100644
+--- a/src/builtin_names.c
++++ b/src/builtin_names.c
+@@ -3689,6 +3689,13 @@ static const LowerRow lower_rows[] = {
+      CRuby does (nil, a callable and Float::INFINITY kept, any other to_int) */
+   { LR_PRODUCE_SIZE, "produce", LR_RECV_CONST, "Enumerator", NULL, NULL, 1, 2, LR_KWHASH, 0, 0, 0,
+     "__sp_produce_size", "builtins/enumerator_produce_size" },
++  /* sample(random: g), shuffle(random: g): the draws of a generator that is no Random */
++  { LR_RANDOM_DRAWS, "sample", LR_RECV_ANY, NULL, NULL, NULL, 1, 2, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
++    "__sp_random_draws", "builtins/random_draws" },
++  { LR_RANDOM_DRAWS, "shuffle", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
++    "__sp_random_draws", "builtins/random_draws" },
++  { LR_RANDOM_DRAWS, "shuffle!", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
++    "__sp_random_draws", "builtins/random_draws" },
+ };
+ #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
+ 
+diff --git a/src/builtin_names.h b/src/builtin_names.h
+index f2a6a2de87..c6a754f1c1 100644
+--- a/src/builtin_names.h
++++ b/src/builtin_names.h
+@@ -1017,7 +1017,8 @@ enum {
+   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
+   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
+   LR_PRODUCE_SIZE,     /* desugar_enumerator_produce_at: a size: it converts at run time */
+-  LR_GETIFADDRS        /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
++  LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
++  LR_RANDOM_DRAWS      /* desugar_random_draws */
+ };
+ /* the receiver: no condition, none, one, the constant recv_name, or a call
+    named recv_name (on the constant recv_const when that is not NULL) */
+diff --git a/src/codegen_call_array.c b/src/codegen_call_array.c
+index 7448f2d91c..401363ffbf 100644
+--- a/src/codegen_call_array.c
++++ b/src/codegen_call_array.c
+@@ -2922,7 +2922,7 @@ int emit_array_random_kw(Compiler *c, int id, Buf *b, const NodeTable *nt, const
+   int nel = 0; nt_arr(nt, kw, "elements", &nel);
+   Repr gtr = repr_of(c, g >= 0 ? g : -1);
+   TyKind gt = g >= 0 ? gtr.as_ty : TY_UNKNOWN;
+-  if (g < 0 || nel != 1 || (gt != TY_RANDOM && gt != TY_POLY)) return 0;
++  if (g < 0 || nel != 1 || gt == TY_UNKNOWN) return 0;
+   /* a boxed receiver answers in the slot the call was given */
+   TyKind et = rt == TY_POLY ? repr_as_ty(c, id) : rt;
+   int ta = ++g_tmp, tg = ++g_tmp;
+@@ -2930,8 +2930,14 @@ int emit_array_random_kw(Compiler *c, int id, Buf *b, const NodeTable *nt, const
+   if (rt == TY_POLY) buf_printf(b, "sp_poly_ary_chk(_t%d, \"%s\", 0); ", ta, name);
+   int tn = -1;
+   if (argc == 2) { tn = ++g_tmp; buf_printf(b, "sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b); buf_puts(b, "; "); }
+-  buf_printf(b, "sp_Random *_t%d = %s", tg, gtr.kind == RK_BOXED ? "sp_poly_random_recv(" : ""); emit_expr(c, g, b);
+-  buf_puts(b, gtr.kind == RK_BOXED ? ", \"rand\"); " : "; ");
++  /* (a generator that is no Random: desugar_random_draws) */
++  const char *gn = nt_kind(nt, g) == NK_CallNode ? nt_str(nt, g, "name") : NULL;
++  const char *draws = gn && sp_streq(gn, "__sp_random_draws") ? "sp_poly_random_draws" : "sp_poly_random_recv";
++  if (gt != TY_RANDOM || gtr.kind == RK_BOXED) {
++    /* (nothing else is a generator: the NoMethodError, not a draw from the global one) */
++    buf_printf(b, "sp_Random *_t%d = %s(", tg, draws); emit_boxed(c, g, b); buf_puts(b, ", \"rand\"); ");
++  }
++  else { buf_printf(b, "sp_Random *_t%d = ", tg); emit_expr(c, g, b); buf_puts(b, "; "); }
+   char call[96];
+   switch (arm->op) {
+   case RKW_SHUFFLE_BANG:
+diff --git a/src/compiler.h b/src/compiler.h
+index f128dd7c60..6633d8342b 100644
+--- a/src/compiler.h
++++ b/src/compiler.h
+@@ -2560,6 +2560,7 @@ typedef struct {
+     int ivn_entries_hold;
+     int vsite_hold;
+     int vsite_hold_ready;
++    int random_draws_typed;   /* sample(random: g) waits for its receiver's type (desugar_random_draws_gate) */
+     int pivs_hold;
+     int ie_own_procs;   /* a split call's block is handed on as a Proc reading its self at run time (ie_own_split_blocks) */
+     int pivs_hold_ready;
+diff --git a/test/sample_shuffle_any_generator.rb b/test/sample_shuffle_any_generator.rb
+new file mode 100644
+index 0000000000..318833a6ea
+--- /dev/null
++++ b/test/sample_shuffle_any_generator.rb
+@@ -0,0 +1,87 @@
++# sample, shuffle and shuffle! with `random:` a generator that is no Random:
++# each index is what its own `rand(limit)` answers. The keyword was dropped
++# and the global generator drew, a count beside it was a NoMethodError, and a
++# value only known at run time took the keyword for the count.
++require "securerandom"
++
++class Scripted
++  attr_reader :limits
++
++  def initialize(*draws)
++    @draws = draws
++    @limits = []
++  end
++
++  def rand(limit)
++    @limits << limit
++    @draws.shift || 0
++  end
++end
++
++module First
++  def self.rand(_limit) = 0
++end
++
++class Odd
++  def initialize(answer) = @answer = answer
++  def rand(_limit) = @answer
++end
++
++def told(generator)
++  answer = yield generator
++  puts "#{answer.inspect} #{generator.limits}"
++end
++
++def failed
++  p yield
++rescue TypeError, RangeError => e
++  puts "#{e.class}: #{e.message}"
++end
++
++ints = [10, 20, 30, 40, 50]
++words = %w[a b c]
++mixed = [1, "two", :three, nil]
++unknown = [words, 7][0]
++
++told(Scripted.new(3)) { |g| ints.sample(random: g) }
++told(Scripted.new(3)) { |g| ints.sample(random: g) + 1 }
++told(Scripted.new(2)) { |g| words.sample(random: g) }
++told(Scripted.new(1)) { |g| mixed.sample(random: g) }
++told(Scripted.new(1)) { |g| unknown.sample(random: g) }
++told(Scripted.new(1, 0)) { |g| words.sample(2, random: g) }
++told(Scripted.new(1, 0)) { |g| unknown.sample(2, random: g) }
++told(Scripted.new) { |g| ints.sample(4, random: g) }
++told(Scripted.new(4, 1)) { |g| ints.sample(5, random: g) }
++told(Scripted.new(2, 1)) { |g| words.sample(2, random: g) }
++told(Scripted.new(3, 3, 0)) { |g| ints.sample(3, random: g) }
++told(Scripted.new(9, 9, 9, 2)) { |g| (1..40).to_a.sample(10, random: g) }
++told(Scripted.new(9, 9, 9, 2)) { |g| (1..40).to_a.sample(11, random: g) }
++told(Scripted.new(9, 9, 9, 2)) { |g| (1..60).to_a.sample(18, random: g) }
++told(Scripted.new) { |g| [].sample(random: g) }
++told(Scripted.new) { |g| [].sample(2, random: g) }
++told(Scripted.new(0, 1)) { |g| words.shuffle(random: g) }
++told(Scripted.new(0, 1)) { |g| unknown.shuffle(random: g) }
++told(Scripted.new(1, 1, 1)) { |g| mixed.shuffle(random: g) }
++told(Scripted.new) { |g| ints.dup.shuffle!(random: g) }
++told(Scripted.new) { |g| [1].shuffle(random: g) }
++
++p ints.sample(random: First), words.shuffle(random: First)
++
++failed { ints.sample(random: Odd.new(5)) }
++failed { ints.sample(random: Odd.new(-1)) }
++failed { ints.sample(random: Odd.new(1.9)) }
++failed { ints.shuffle(random: Odd.new(nil)) }
++
++# The generator is asked for once, not for every index.
++made = 0
++ints.shuffle(random: (made += 1; Scripted.new))
++p made
++
++# SecureRandom, and a Random where either may come.
++p ints.include?(ints.sample(random: SecureRandom))
++p unknown.include?(unknown.sample(random: SecureRandom))
++p ints.sample(2, random: SecureRandom).size, unknown.sample(2, random: SecureRandom).size
++p ints.shuffle(random: SecureRandom).sort == ints
++[Random.new(4), First].each { |g| p ints.include?(ints.sample(random: g)) }
++seeded = Random.new(9)
++p ints.shuffle(random: seeded) == ints.shuffle(random: Random.new(9))
+diff --git a/test/sample_shuffle_any_generator.rb.expected b/test/sample_shuffle_any_generator.rb.expected
+new file mode 100644
+index 0000000000..83482c9b1c
+--- /dev/null
++++ b/test/sample_shuffle_any_generator.rb.expected
+@@ -0,0 +1,36 @@
++40 [5]
++41 [5]
++"c" [3]
++"two" [4]
++"b" [3]
++["b", "a"] [3, 2]
++["b", "a"] [3, 2]
++[10, 20, 30, 40] [5, 4, 3, 2]
++[50, 20, 10, 30, 40] [5, 4, 3, 2, 1]
++["c", "b"] [3, 2]
++[40, 50, 10] [5, 4, 3]
++[10, 11, 12, 3, 1, 2, 4, 5, 6, 7] [40, 39, 38, 37, 36, 35, 34, 33, 32, 31]
++[10, 11, 12, 6, 5, 4, 7, 8, 9, 1, 2] [40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30]
++[10, 11, 12, 6, 5, 4, 7, 8, 9, 1, 2, 3, 13, 14, 15, 16, 17, 18] [60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, 47, 46, 45, 44, 43]
++nil []
++[] []
++["c", "b", "a"] [3, 2]
++["c", "b", "a"] [3, 2]
++[1, :three, nil, "two"] [4, 3, 2]
++[20, 30, 40, 50, 10] [5, 4, 3, 2]
++[1] []
++10
++["b", "c", "a"]
++RangeError: random number too big 5
++RangeError: random number too small -1
++20
++TypeError: no implicit conversion of nil into Integer
++1
++true
++true
++2
++2
++true
++true
++true
++true
+diff --git a/test/sample_shuffle_one_generator.rb b/test/sample_shuffle_one_generator.rb
+new file mode 100644
+index 0000000000..2b5d3c7d2e
+--- /dev/null
++++ b/test/sample_shuffle_one_generator.rb
+@@ -0,0 +1,26 @@
++# The one generator of the program, whose class is known where it is passed
++# (sample_shuffle_any_generator.rb has a program of several), kept in an
++# instance variable; its strings are collected while the draws go on.
++class Dealer
++  def initialize(random) = @random = random
++  def pick(cards) = cards.sample(random: @random)
++  def hand(cards, count) = cards.sample(count, random: @random)
++  def deal(cards) = cards.shuffle(random: @random)
++end
++
++class Busy
++  def rand(limit)
++    made = Array.new(50) { |i| i.to_s * 20 }
++    (made.size + limit) % limit
++  end
++end
++
++cards = Array.new(100) { |i| "card#{i}" }
++dealer = Dealer.new(Busy.new)
++p dealer.pick(cards), dealer.hand(cards, 3), dealer.hand(cards, 30).last
++p dealer.deal(cards).first(3)
++whole = 0
++300.times { whole += 1 if dealer.deal(cards).uniq.size == 100 && dealer.hand(cards, 20).all?(String) }
++p whole
++kind = Random
++p cards.include?(cards.sample(random: kind))
+diff --git a/test/sample_shuffle_one_generator.rb.expected b/test/sample_shuffle_one_generator.rb.expected
+new file mode 100644
+index 0000000000..a10ffddee2
+--- /dev/null
++++ b/test/sample_shuffle_one_generator.rb.expected
+@@ -0,0 +1,6 @@
++"card50"
++["card50", "card51", "card52"]
++"card79"
++["card30", "card27", "card46"]
++300
++true
+diff --git a/test/sample_shuffle_own_method_generator.rb b/test/sample_shuffle_own_method_generator.rb
+new file mode 100644
+index 0000000000..1866b180c1
+--- /dev/null
++++ b/test/sample_shuffle_own_method_generator.rb
+@@ -0,0 +1,33 @@
++# sample and shuffle with a generator in a program that has a `sample` and a
++# `shuffle` of its own: an Array's draws still come from the generator, the
++# program's own method takes its keyword as it was passed, and what is no
++# generator is an error, not a draw from the global one.
++require "securerandom"
++
++class First
++  def rand(_limit) = 0
++end
++
++class Survey
++  def sample(random:) = "survey by #{random.class}"
++  def shuffle(random:) = "shuffled by #{random.class}"
++end
++
++first = First.new
++cards = %w[a b c d]
++p cards.sample(random: first), cards.sample(2, random: first), cards.shuffle(random: first)
++p cards.dup.shuffle!(random: first)
++p Array.new(20) { cards.sample(random: first) }.uniq
++puts Survey.new.sample(random: first), Survey.new.shuffle(random: first)
++p cards.include?(cards.sample(random: SecureRandom))
++
++begin
++  cards.sample(random: Survey.new)
++rescue NoMethodError => e
++  puts e.message[/method 'rand'/]
++end
++begin
++  cards.shuffle(random: 3)
++rescue NoMethodError => e
++  puts e.message[/method 'rand'/]
++end
+diff --git a/test/sample_shuffle_own_method_generator.rb.expected b/test/sample_shuffle_own_method_generator.rb.expected
+new file mode 100644
+index 0000000000..6a30a9177b
+--- /dev/null
++++ b/test/sample_shuffle_own_method_generator.rb.expected
+@@ -0,0 +1,10 @@
++"a"
++["a", "b"]
++["b", "c", "d", "a"]
++["b", "c", "d", "a"]
++["a"]
++survey by First
++shuffled by First
++true
++method 'rand'
++method 'rand'
