@@ -1,7 +1,7 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1225-4]
+    branches: [ci/upstream-gates-1225-5]
 permissions:
   contents: read
 env:
@@ -16,10 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - unmodified
-          - send-writers-stale-pool
-          - instance-exec-object-method
-          - kept-block-iterators
+          - object-method-library-name
     env:
       FIX: ${{ matrix.fix }}
     steps:

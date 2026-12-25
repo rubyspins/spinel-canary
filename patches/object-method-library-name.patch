@@ -1,0 +1,77 @@
+diff --git a/src/call_plan.c b/src/call_plan.c
+index 43a589b75..5f8672e13 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -1468,6 +1468,10 @@ void cplan_root_ahead_free(Compiler *c) {
+   free(c->root_ahead); c->root_ahead = NULL; c->nroot_ahead = c->croot_ahead = 0;
+ }
+ /* See call_plan.h. */
++int cplan_builtin_row_ahead(Compiler *c, int id, const char *name) {
++  return cplan_root_ahead(c, id, name)->nbi > 0;
++}
++/* See call_plan.h. */
+ int cplan_root_default(Compiler *c, int id, const char **ahead, int *ahead_ci, int cap, int *nahead) {
+   const NodeTable *nt = c->nt;
+   const char *name = nt_str(nt, id, "name"), *obj = core_class_name(CORE_OBJECT);
+diff --git a/src/call_plan.h b/src/call_plan.h
+index 4a1fdfb85..53ed1dd9b 100644
+--- a/src/call_plan.h
++++ b/src/call_plan.h
+@@ -1128,6 +1128,8 @@ CplanStringValue cplan_string_value(Compiler *c, int id);
+ /* Object's fallback for receivers no class arm took. A rewritten
+    builtin super bypasses the program method. Returns its scope or -1. */
+ int cplan_object_default(Compiler *c, int id, const char *name);
++/* Does a builtin class with a row of its own, one a boxed value can be of, answer name ahead of Object? */
++int cplan_builtin_row_ahead(Compiler *c, int id, const char *name);
+ /* Whether a reopening on Object or Kernel supplies a fallback for
+    values outside the boxed builtin's domain. */
+ int cplan_poly_root_override(Compiler *c, int id, const char *name);
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index aab3a2530..be1c32a94 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -10985,9 +10985,11 @@ static int emit_poly_builtin_default_at(Compiler *c, int id, int recv, const cha
+   int object_mi = cplan_object_default(c, id, name);
+   if (is_ivar_reflection_name(name) && object_mi >= 0)
+     bt = (TyKind)c->scopes[object_mi].ret;
+-  /* (so is a name no builtin has: the answer recorded for the arm was read before the method's own type settled, an
+-     Integer where `def one(n) = n + 1` came to answer a box; a String answered as its handle is boxed as recorded) */
+-  else if (object_mi >= 0 && !builtin_object_method_known(name) && !builtin_some_class_answers_ahead_of(name, "Object") &&
++  /* (so is a name no builtin of a value has: the answer recorded for the arm was read before the method's own type
++     settled, an Integer where `def one(n) = n + 1` came to answer a box; a String answered as its handle is boxed as
++     recorded. A class of CRuby's tables alone, whose instances no box holds, is none: Gem::SourceFetchProblem's
++     `error`) */
++  else if (object_mi >= 0 && !builtin_object_method_known(name) && !cplan_builtin_row_ahead(c, id, name) &&
+            !ty_is_unknown_or_void((TyKind)c->scopes[object_mi].ret) && !repr_method_ret_is_handle(&c->scopes[object_mi]))
+     bt = (TyKind)c->scopes[object_mi].ret;
+   /* a writer's arm run for its effect (tr < 0), whose value is its
+diff --git a/test/object_method_library_class_name.rb b/test/object_method_library_class_name.rb
+new file mode 100644
+index 000000000..514fb583a
+--- /dev/null
++++ b/test/object_method_library_class_name.rb
+@@ -0,0 +1,16 @@
++# A method of Object of a name only a library class of CRuby's has (`error`,
++# Gem::SourceFetchProblem's), whose answer widens after the call is first
++# read: every receiver got a NoMethodError.
++class Example
++  def expect(actual) = (p actual)
++end
++$list = []
++def it(&block) = $list << block
++module Helpers
++  def error(code, field = nil) = [code, field]
++  def wordy(code, field = 2) = {"code" => code, "field" => field}
++end
++include Helpers
++it { expect(error("a")) }
++it { expect(wordy("x")) }
++$list.each { |b| Example.new.instance_exec(&b) }
+diff --git a/test/object_method_library_class_name.rb.expected b/test/object_method_library_class_name.rb.expected
+new file mode 100644
+index 000000000..2d75d1f2f
+--- /dev/null
++++ b/test/object_method_library_class_name.rb.expected
+@@ -0,0 +1,2 @@
++["a", nil]
++{"code" => "x", "field" => 2}
