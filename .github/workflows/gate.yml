@@ -1,12 +1,12 @@
 name: Fork gates
 on:
   push:
-    branches: [ci/fork-gates-1225-8]
+    branches: [ci/fork-gates-1225-9]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 985293e0bb2111a3a4e37cef217afe150163c11d
+  BASE: 463a18532db8a88ebc19455fcb2f4f32a4d94c4a
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - app-specs
+          - obj-cont
     env:
       FIX: ${{ matrix.fix }}
     steps:
