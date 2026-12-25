@@ -1,11 +1,12 @@
 diff --git a/src/codegen_call.c b/src/codegen_call.c
-index 0b8025e4b8..ee915f1c84 100644
+index 5749cef063..3c06a6f956 100644
 --- a/src/codegen_call.c
 +++ b/src/codegen_call.c
-@@ -23402,6 +23402,101 @@ void emit_numeric_subclass_arms(Compiler *c, const char *v, int exact, Buf *b) {
-   if (n) buf_puts(b, "))");
+@@ -25452,6 +25452,102 @@ int emit_guard_kind_test(const char *cn, const char *v, Buf *b) {
+   }
+   return 0;
  }
- 
++
 +/* Is emit_poly_isa_test's test for class cid no more than a comparison of the
 +   value's cls_id with the ids of classes of the program? Marks them in ids,
 +   one byte a class. 0, with none marked, where the test asks anything else: a
@@ -105,12 +106,12 @@ index 0b8025e4b8..ee915f1c84 100644
     instance_of? form, no ancestry). Shared by is_a?/kind_of?/instance_of? and by
     `Klass === poly`, which used to carry its own shorter copy of the table and
 diff --git a/src/codegen_call_arms.h b/src/codegen_call_arms.h
-index a5d5d76bbf..3614d540b2 100644
+index c088a0738c..faf047555f 100644
 --- a/src/codegen_call_arms.h
 +++ b/src/codegen_call_arms.h
-@@ -114,6 +114,9 @@ typedef struct { CtorArityArm *arms; int narms; } CtorArityArms;
- void emit_bigint_operand(Compiler *c, int node, Buf *b);
+@@ -119,6 +119,9 @@ void emit_bigint_operand(Compiler *c, int node, Buf *b);
  int cmp_operand_may_be_nil(Compiler *c, int id);
+ int emit_guard_kind_test(const char *cn, const char *v, Buf *b);
  int emit_poly_isa_test(Compiler *c, const char *cn, int cid, const char *v, int exact, Buf *b);
 +int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt);
 +int poly_isa_ids(Compiler *c, int cid, int exact, unsigned char *ids);
@@ -119,10 +120,10 @@ index a5d5d76bbf..3614d540b2 100644
  int emit_scalar_class_test(Compiler *c, int node, TyKind t, const char *cn, int mod, int exact, Buf *b);
  int hoist_boxed_rooted(Compiler *c, int node);
 diff --git a/src/codegen_call_operator.c b/src/codegen_call_operator.c
-index cfc5d84904..1b1ab96d2e 100644
+index 8efd39ce26..743e6d5dda 100644
 --- a/src/codegen_call_operator.c
 +++ b/src/codegen_call_operator.c
-@@ -585,7 +585,7 @@ static int kind_query_overridden(Compiler *c, int id, const char *name) {
+@@ -605,7 +605,7 @@ static int kind_query_overridden(Compiler *c, int id, const char *name) {
     the dispatch's arms reach it, and answer every other value with the
     builtin test -- by emitting this same call again as its builtin arm
     (g_pd_skip), which the tests below are then for. */
@@ -132,10 +133,10 @@ index cfc5d84904..1b1ab96d2e 100644
  }
  
 diff --git a/src/codegen_expr.c b/src/codegen_expr.c
-index 19acf020e3..58daaa9926 100644
+index 83219cf9d1..b0eb46bdf8 100644
 --- a/src/codegen_expr.c
 +++ b/src/codegen_expr.c
-@@ -6479,6 +6479,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
+@@ -6517,6 +6517,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
      /* (both operands Booleans at this site and the chain's own type is a Boolean too: another site's block
         value, which the cached type unifies, makes it boxed, and the flat C `&&` answers an int) */
      if (lt == TY_BOOL && repr_as_ty(c, right) == TY_BOOL && res == TY_BOOL) {

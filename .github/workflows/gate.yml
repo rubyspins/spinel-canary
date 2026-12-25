@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/fork-gates-1225-17]
+    branches: [ci/fork-gates-1225-18]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 39ba474ec363b5afa392f77019e8b5642c62717e
+  BASE: 418635473dc040db57d5deabc7381f1e5eeb1523
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -16,8 +16,12 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - class-tests-or-set
-          - safe-nav-own-method-answer
+          - unmodified
+          - time-at-time-with-part
+          - append-chain-block-tail
+          - record-to-h-super
+          - safe-nav-own-method-answer-up
+          - class-tests-or-set-up
     env:
       FIX: ${{ matrix.fix }}
     steps:

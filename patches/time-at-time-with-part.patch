@@ -1,29 +1,8 @@
-From 1dfb797ead5a5fbe86933c3534afe9dfc6cb0162 Mon Sep 17 00:00:00 2001
-From: Ihor <play@shogi-dojo.com>
-Date: Fri, 25 Dec 2026 14:23:29 +0200
-Subject: [PATCH] Raise TypeError for a Time beside a part of a second in
- Time.at
-
-Time.at(t, usec), with a unit or with in: too, took a Time for the seconds
-and added the part to it. CRuby takes a number there. ruby/spec's Time.at
-example "raises a TypeError" for a Time and a second argument passes now.
----
- lib/sp_poly_cold.c                      |  9 +++++++-
- lib/spinel_rt.h                         |  3 +++
- src/codegen_call_arms.h                 |  3 ++-
- src/codegen_call_ctor.c                 | 23 ++++++++++++++++++--
- src/codegen_call_module.c               | 10 ++++++---
- test/time_at_time_with_part.rb          | 28 +++++++++++++++++++++++++
- test/time_at_time_with_part.rb.expected | 24 +++++++++++++++++++++
- 7 files changed, 93 insertions(+), 7 deletions(-)
- create mode 100644 test/time_at_time_with_part.rb
- create mode 100644 test/time_at_time_with_part.rb.expected
-
 diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
-index 3d1f99ea5f..f5ccc707a9 100644
+index 7dffcd5969..4ddaf9b02f 100644
 --- a/lib/sp_poly_cold.c
 +++ b/lib/sp_poly_cold.c
-@@ -12442,6 +12442,13 @@ sp_Time sp_timev_at_sec(sp_RbVal sec) {
+@@ -12450,6 +12450,13 @@ sp_Time sp_timev_at_sec(sp_RbVal sec) {
    sp_Time t = {0};
    return t;
  }
@@ -37,7 +16,7 @@ index 3d1f99ea5f..f5ccc707a9 100644
  
  /* t + sub / per seconds (per: the units in a second), sub a Rational or a
     Float: exact for a Rational whose terms fit, and for a Float through the
-@@ -12507,7 +12514,7 @@ sp_Time sp_timev_at_args(sp_RbVal args) { args = sp_arr_res(args);
+@@ -12515,7 +12522,7 @@ sp_Time sp_timev_at_args(sp_RbVal args) { args = sp_arr_res(args);
    if (n < 1 || n > 3)
      sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %lld, expected 1..3)", (long long)n));
    sp_RbVal sec = args.tag == SP_TAG_OBJ && sp_poly_is_array_kind(args.cls_id) ? sp_poly_arr_get(args, 0) : args;
@@ -47,10 +26,10 @@ index 3d1f99ea5f..f5ccc707a9 100644
    long mult = 1000;
    if (n == 3) {
 diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
-index 922e4616ef..dafb57d4ca 100644
+index 1e8680ef86..5304cfea7f 100644
 --- a/lib/spinel_rt.h
 +++ b/lib/spinel_rt.h
-@@ -11301,6 +11301,9 @@ sp_Time sp_timev_at_sec(sp_RbVal sec);
+@@ -11330,6 +11330,9 @@ sp_Time sp_timev_at_sec(sp_RbVal sec);
  sp_RbVal sp_time_num_v(sp_RbVal v);   /* sp_poly_cold.c: an object as the number of seconds a Time takes */
  sp_Time sp_timev_shift_obj(sp_Time t, sp_RbVal offset, int neg);
  static SP_O0_INLINE SP_UNUSED sp_Time *sp_time_at_poly(sp_RbVal sec) { return sp_time_ref(sp_timev_at_sec(sec)); }
@@ -61,10 +40,10 @@ index 922e4616ef..dafb57d4ca 100644
  static SP_O0_INLINE sp_Time *sp_time_at_args(sp_RbVal args) { return sp_time_ref(sp_timev_at_args(args)); }
  /* Time.at(*args, **kw) with its keywords boxed (sp_poly_cold.c) */
 diff --git a/src/codegen_call_arms.h b/src/codegen_call_arms.h
-index 073e0548be..d041709001 100644
+index c088a0738c..44e2c65a8e 100644
 --- a/src/codegen_call_arms.h
 +++ b/src/codegen_call_arms.h
-@@ -492,7 +492,8 @@ void emit_time_in_zone(Compiler *c, int ts, int zone, Buf *b);
+@@ -493,7 +493,8 @@ void emit_time_in_zone(Compiler *c, int ts, int zone, Buf *b);
  int time_num_object(Compiler *c, int node);
  int time_num_boxed(Compiler *c, int node);
  void emit_time_num_boxed(Compiler *c, int node, Buf *b);
@@ -75,7 +54,7 @@ index 073e0548be..d041709001 100644
  int emit_clock_id(Compiler *c, int node, int res, Buf *b);
  void emit_math_arg(Compiler *c, int node, Buf *out);
 diff --git a/src/codegen_call_ctor.c b/src/codegen_call_ctor.c
-index 5e7c98e6dd..e86a2c6179 100644
+index 291c45a1fe..5c54031755 100644
 --- a/src/codegen_call_ctor.c
 +++ b/src/codegen_call_ctor.c
 @@ -300,9 +300,28 @@ void emit_time_num_boxed(Compiler *c, int node, Buf *b) {
@@ -221,6 +200,3 @@ index 0000000000..cdf67079df
 +a
 +b
 +TypeError: can't convert Time into an exact number
--- 
-2.50.1 (Apple Git-155)
-
