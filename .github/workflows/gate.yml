@@ -1,7 +1,7 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/fork-gates-1225-14]
+    branches: [ci/fork-gates-1225-15]
 permissions:
   contents: read
 env:
@@ -16,10 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - unmodified
-          - with-index-slot-setter
-          - each-with-index-answer
-          - time-at-time-with-part
+          - append-chain-block-tail
     env:
       FIX: ${{ matrix.fix }}
     steps:
