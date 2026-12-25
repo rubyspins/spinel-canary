@@ -1,12 +1,12 @@
 name: Fork gates
 on:
   push:
-    branches: [ci/fork-gates-1224-6]
+    branches: [ci/fork-gates-1225-7]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 963142c229efafdadde375064a7bb5bd2466a5bd
+  BASE: 985293e0bb2111a3a4e37cef217afe150163c11d
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -16,8 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - spec
-          - spec-on-65
+          - refusals
     env:
       FIX: ${{ matrix.fix }}
     steps:
