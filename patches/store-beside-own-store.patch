@@ -1,0 +1,62 @@
+diff --git a/src/analyze.c b/src/analyze.c
+index b3ed35cec..621dddcc5 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -17732,6 +17732,11 @@ static int desugar_enum_named_call_rest(Compiler *c, int id, NodeTable *nt, cons
+                     (cplan_method_vis(c, id, scid, nm, 0, NULL) == SP_VIS_PUBLIC ||
+                      nt_kind(nt, hrc) == NK_SelfNode))) &&
+                   comp_builtin_kind_reopen_mi(c, id, TY_POLY_POLY_HASH, "[]=") < 0;
++        /* (where a class of the program has a store of its own, a receiver
++           typed a Hash now may be widened by a later round to hold that
++           class too, and its method is no []=: the rename waits for the
++           settled types, the pass after the fixpoint) */
++        if (ty_is_hash(hrt) && !sub && an_user_defines_or_reads(c, "store")) return 1;
+         if (ty_is_hash(hrt) || sub) {
+           int own_aset = ty_is_hash(hrt) && comp_builtin_kind_reopen_mi(c, id, hrt, "[]=") >= 0;
+           if (!nt_str(nt, id, "written_name")) nt_node_set_str(nt, id, "written_name", "store");   /* (cplan_call_name) */
+diff --git a/test/store_own_method_beside_hash.rb b/test/store_own_method_beside_hash.rb
+new file mode 100644
+index 000000000..934f590d4
+--- /dev/null
++++ b/test/store_own_method_beside_hash.rb
+@@ -0,0 +1,25 @@
++# `store` on a block parameter that holds a Hash first and an object with its
++# own `store` later: each answers with its own method.
++class Shelf
++  def initialize = @kept = []
++  def store(k, v)
++    @kept << [k, v]
++    "kept #{@kept.size}"
++  end
++end
++
++table = {}
++[table, Shelf.new].each { |x| p x.store("k", 1) }
++p table
++
++def put(x, k, v) = x.store(k, v)
++p put({}, :a, 2), put(Shelf.new, :a, 2)
++
++# A receiver that is only ever a Hash.
++h = {"a" => 1}
++p h.store("b", 2), h
++sizes = Hash.new(0)
++%w[x yy x].each { |w| sizes.store(w, sizes[w] + w.size) }
++p sizes
++last = h.store("c", 3) + 1
++p last
+diff --git a/test/store_own_method_beside_hash.rb.expected b/test/store_own_method_beside_hash.rb.expected
+new file mode 100644
+index 000000000..6ad4507df
+--- /dev/null
++++ b/test/store_own_method_beside_hash.rb.expected
+@@ -0,0 +1,9 @@
++1
++"kept 1"
++{"k" => 1}
++2
++"kept 1"
++2
++{"a" => 1, "b" => 2}
++{"x" => 2, "yy" => 2}
++4
