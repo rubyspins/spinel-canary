@@ -1,0 +1,124 @@
+diff --git a/src/analyze_infer.c b/src/analyze_infer.c
+index aeedd28efd..f1f8bb4144 100644
+--- a/src/analyze_infer.c
++++ b/src/analyze_infer.c
+@@ -8338,18 +8338,18 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt,
+       TyKind vrt = infer_type(c, recv);
+       if (vrt == TY_POLY || vrt == TY_CLASS) { *out = TY_POLY; return 1; }
+     }
+-    /* File.open / File.new without a block -> a typed IO handle */
++    /* File.open without a block, and File.new, which ignores one -> a typed IO handle */
+     if ((bcore == CORE_FILE || bcore == CORE_FILETEST) && is_open_constructor(name)) {
+       int blk = nt_ref(nt, id, "block");
+-      if (blk < 0) { *out = TY_IO; return 1; }
++      if (blk < 0 || is_new_name(name)) { *out = TY_IO; return 1; }
+       const char *bp0 = block_param_name(c, blk, 0);
+       Scope *bs = bp0 ? comp_scope_of(c, blk) : NULL;
+       LocalVar *blv = (bs && bp0) ? scope_local(bs, bp0) : NULL;
+       if (blv && !an_pure_reads) lv_set_type(blv, TY_IO);
+       /* File.open's block form answers the block's value (file_open_answer_block):
+-         its last statement's type, as Mutex#synchronize's. File.new ignores a
+-         block and answers the file; a block with a `next` or `break`, or an empty
+-         one (which the predicate does not take), keeps the boxed answer. */
++         its last statement's type, as Mutex#synchronize's; a block with a `next`
++         or `break`, or an empty one (which the predicate does not take), keeps
++         the boxed answer. */
+       if (file_open_answer_block(c, id) == blk) {
+         int fbd = nt_ref(nt, blk, "body"), fbn = 0;
+         const int *fbb = fbd >= 0 ? nt_arr(nt, fbd, "body", &fbn) : NULL;
+diff --git a/src/codegen_call_module.c b/src/codegen_call_module.c
+index c40589058d..5807c7ee8f 100644
+--- a/src/codegen_call_module.c
++++ b/src/codegen_call_module.c
+@@ -974,7 +974,8 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+          sp_poly_arg_str_chk and raised "no implicit conversion of Integer
+          into String" for the flag word CRuby accepts (#4596). */
+       fo.poly_mode = mnode >= 0 && !fo.int_mode && repr_of(c, mnode).kind == RK_BOXED;
+-      if (block < 0) {
++      /* (File.new takes no block: one given is left unused) */
++      if (block < 0 || is_new_name(name)) {
+         emit_file_open_enc(c, &fo, b);
+         return 1;
+       }
+@@ -1574,9 +1575,19 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
+      would go unrun. One the method the program called ignores (Dir[]) is converted ahead of the call, as CRuby
+      converts it after the arguments, where they run nothing) */
+   int blk = nt_ref(nt, id, "block");
++  /* (a `&` argument leaves the count to the callee, emit_builtin_arity_guard: with no path it is the plain call's
++     ArgumentError) */
++  if (rcore == CORE_FILE && argc == 0 && is_new_name(name) && blk >= 0) {
++    Buf pb = {0};
++    emit_ignored_block_arg(c, id, &pb);
++    emit_wrong_count(c, id, "1..3", 0, 0, pb.p, b);
++    free(pb.p);
++    return 1;
++  }
+   if ((rcore == CORE_FILE || rcore == CORE_DIR) && blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) {
+     Buf pb = {0}, ab = {0};
+-    int ign = builtin_cmethod_block_use(core_class_name(rcore), cplan_call_name(nt, id), NULL, NULL) == BU_IGNORES;
++    int use = builtin_cmethod_block_use(core_class_name(rcore), cplan_call_name(nt, id), NULL, NULL);
++    int ign = use == BU_IGNORES || use == BU_IGNORES_WARNS;
+     if (!ign ? builtin_cmethod_block_use(core_class_name(rcore), name, NULL, NULL) == BU_RUNS : !emit_ignored_block_arg(c, id, &pb))
+       unsupported_feature(c, id, "a File or Dir class method given a `&` argument that is not a Proc, a Method or "
+                                  "nil, or one Dir[] ignores after arguments that act");
+diff --git a/test/file_new_ignores_block.rb b/test/file_new_ignores_block.rb
+new file mode 100644
+index 0000000000..57c50c2200
+--- /dev/null
++++ b/test/file_new_ignores_block.rb
+@@ -0,0 +1,34 @@
++# File.new takes no block: one given is left unused, and the answer is the open
++# file, where File.open runs the block and closes the file.
++def with_block(path, &blk) = File.new(path, &blk)
++def of_class(k, path, &blk) = k.new(path, &blk)
++def of_splat(k, *args, &blk) = k.new(*args, &blk)
++def pick(n) = [File, Array][n]
++
++f = File.new(__FILE__) { |x| puts "not run #{x}" }
++p f.class, f.closed?
++puts f.gets
++f.close
++
++unused = proc { puts "not run" }
++[with_block(__FILE__) { puts "not run" }, with_block(__FILE__), File.new(__FILE__, "r", &unused),
++ File.new(__FILE__, "r", &nil)].each do |g|
++  p g.closed?
++  g.close
++end
++
++g = of_class(pick(ARGV.size), __FILE__) { puts "not run" }
++p g.class, g.closed?
++g = of_splat(pick(ARGV.size), __FILE__, "r") { puts "not run" }
++p g.class, g.closed?
++p of_splat(pick(ARGV.size + 1), 2, 0)
++
++# With no path the count is wrong, block or not.
++def none(&blk) = File.new(&blk)
++2.times do |i|
++  i == 0 ? none { } : none
++rescue ArgumentError => e
++  puts e.message
++end
++
++p File.open(__FILE__) { |x| x.closed? }
+diff --git a/test/file_new_ignores_block.rb.expected b/test/file_new_ignores_block.rb.expected
+new file mode 100644
+index 0000000000..9d5e1408bd
+--- /dev/null
++++ b/test/file_new_ignores_block.rb.expected
+@@ -0,0 +1,15 @@
++File
++false
++# File.new takes no block: one given is left unused, and the answer is the open
++false
++false
++false
++false
++File
++false
++File
++false
++[0, 0]
++wrong number of arguments (given 0, expected 1..3)
++wrong number of arguments (given 0, expected 1..3)
++false

@@ -1,3 +1,24 @@
+diff --git a/packages/sqlite3/test/date_beside_extension.rb b/packages/sqlite3/test/date_beside_extension.rb
+new file mode 100644
+index 0000000000..06d42c8a7e
+--- /dev/null
++++ b/packages/sqlite3/test/date_beside_extension.rb
+@@ -0,0 +1,7 @@
++# The sqlite3 extension asks respond_to? with a block forwarded, beside the
++# date package, which defines a private method more than once.
++require "sqlite3"
++require "date"
++
++p Date.new(2026, 1, 2).to_s
++p DateTime.new(2026, 1, 2, 3, 4).min
+diff --git a/packages/sqlite3/test/date_beside_extension.rb.expected b/packages/sqlite3/test/date_beside_extension.rb.expected
+new file mode 100644
+index 0000000000..544cc51694
+--- /dev/null
++++ b/packages/sqlite3/test/date_beside_extension.rb.expected
+@@ -0,0 +1,2 @@
++"2026-01-02"
++4
 diff --git a/src/call_plan.c b/src/call_plan.c
 index a00e80cc25..9e4dd6329c 100644
 --- a/src/call_plan.c
@@ -77,24 +98,3 @@ index 0000000000..fc1a331960
 +[false, false, true, false]
 +[true, true, true, true]
 +[false, false, false, false]
-diff --git a/test/sqlite3_date_loaded.rb b/test/sqlite3_date_loaded.rb
-new file mode 100644
-index 0000000000..06d42c8a7e
---- /dev/null
-+++ b/test/sqlite3_date_loaded.rb
-@@ -0,0 +1,7 @@
-+# The sqlite3 extension asks respond_to? with a block forwarded, beside the
-+# date package, which defines a private method more than once.
-+require "sqlite3"
-+require "date"
-+
-+p Date.new(2026, 1, 2).to_s
-+p DateTime.new(2026, 1, 2, 3, 4).min
-diff --git a/test/sqlite3_date_loaded.rb.expected b/test/sqlite3_date_loaded.rb.expected
-new file mode 100644
-index 0000000000..544cc51694
---- /dev/null
-+++ b/test/sqlite3_date_loaded.rb.expected
-@@ -0,0 +1,2 @@
-+"2026-01-02"
-+4
