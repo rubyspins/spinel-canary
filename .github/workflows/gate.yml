@@ -4,7 +4,7 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1225-24]
+    branches: [ci/fork-gates-1226-1]
 permissions:
   contents: read
 env:
@@ -22,9 +22,7 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - each-with-index-answer@7783a8c658624987a17529aa9d43abe7e44e7f15
-          - class-tests-or-set@7783a8c658624987a17529aa9d43abe7e44e7f15
-          - safe-nav-own-method-answer@7783a8c658624987a17529aa9d43abe7e44e7f15
+          - unmodified@86e6851b65e45633f6c9fa17621da0847a8a3d79
         leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest]
     env:
       FIXAT: ${{ matrix.fix }}
@@ -139,6 +137,7 @@ jobs:
         working-directory: spinel
         run: |
           for p in ../patches/*.patch; do
+            test -f "$p" || continue
             git worktree add -q --detach ../t HEAD
             git -C ../t apply --index "$PWD/$p" || { echo "for another base: $p"; git worktree remove --force ../t; continue; }
             for t in $(git -C ../t diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
