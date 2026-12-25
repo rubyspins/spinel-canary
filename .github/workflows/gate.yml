@@ -1,96 +1,68 @@
-name: Fork gates
+name: Upstream probe
 on:
   push:
-    branches: [ci/fork-gates-1225-10]
+    branches: [ci/upstream-probe-1225]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 4e980b667a3ab04af47683ec6cbcfbacd144f047
+  BASE: 639c96cdb0d511d7f81875cbb050735a7a0e26c9
 jobs:
-  gate:
+  probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 355
-    name: gate / ${{ matrix.fix }}
-    strategy:
-      fail-fast: false
-      matrix:
-        fix:
-          - mem-faults
-    env:
-      FIX: ${{ matrix.fix }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
       - uses: actions/checkout@v6
-        with:
-          repository: rubyspins/spinel
-          ref: ${{ env.BASE }}
-          path: spinel
-          fetch-depth: 2
-          persist-credentials: false
+        with: {repository: matz/spinel, ref: "${{ env.BASE }}", path: spinel, persist-credentials: false}
       - uses: ruby/setup-ruby@v1
         with: {ruby-version: '4.0'}
-      - name: Apply the patch
-        if: matrix.fix != 'unmodified'
-        working-directory: spinel
-        run: |
-          test "$(git rev-parse HEAD)" = "$BASE"
-          git apply --index "../patches/$FIX.patch"
-          git diff --cached --check
-          git diff --cached --stat
-          ruby tools/gate.rb check
-      - name: Compare the new tests with CRuby
-        if: matrix.fix != 'unmodified'
-        working-directory: spinel
-        run: |
-          ruby -v
-          for t in $(git diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
-            test -f "$t.expected" || continue
-            if grep -q 'not-cruby' "$t"; then echo "not CRuby's: $t"; continue; fi
-            ruby --enable-frozen-string-literal "$t" 2>/dev/null | diff -u "$t.expected" - && echo "matches CRuby: $t"
-          done
-      - name: Install dependencies
+      - name: Build
         working-directory: spinel
         run: |
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get install -y -qq lld
           make deps
-      - name: Run the new tests on the unmodified compiler
-        if: matrix.fix == 'unmodified'
-        working-directory: spinel
-        run: |
           make -j"$(nproc)" all > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
-          for p in ../patches/*.patch; do
-            git worktree add -q --detach ../t HEAD; git -C ../t apply --index "$PWD/$p"
-            for t in $(git -C ../t diff --cached --name-only --diff-filter=A -- test packages | grep '\.rb$'); do
-              test -f "../t/$t.expected" || continue
-              if ! bin/spinel "../t/$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile: $t"
-              elif timeout 60 ../exe 2>/dev/null | cmp -s - "../t/$t.expected"; then echo "passes already: $t"
-              else echo "wrong answer: $t"; fi
-            done
-            git worktree remove --force ../t
-          done | tee ../before.txt
-          cat ../before.txt >> "$GITHUB_STEP_SUMMARY"
-      - name: Run the full gate
+      - name: Run the fork's tests on it
         working-directory: spinel
-        shell: bash
         run: |
-          set -o pipefail
-          make -k -j"$(nproc)" gate 2>&1 | tee ../gate.log
-          grep -Fx 'gate: ALL GREEN' ../gate.log
-      - name: Summarize results
-        if: always()
+          ulimit -s 65520 || true
+          mkdir ../out; cp -R ../probe/. .
+          one() {
+            t=$1; o=../out/$(basename "$t" .rb)
+            if ! timeout 300 bin/spinel "$t" -o "$o" > "$o.cc" 2>&1; then echo "NOCOMPILE $t"; tail -4 "$o.cc" | cut -c1-240 | sed 's/^/    /'
+            else timeout 60 "$o" > "$o.txt" 2> "$o.err" < /dev/null; rc=$?
+              if cmp -s "$o.txt" "$t.expected"; then echo "ok $t"; else echo "WRONG rc=$rc $t"; diff "$o.txt" "$t.expected" | head -6 | cut -c1-200 | sed 's/^/    /'; head -3 "$o.err" | cut -c1-200 | sed 's/^/    /'; fi
+            fi
+          }
+          export -f one
+          (cd ../probe; find . -name '*.rb' | sed 's#^\./##' | sort) | xargs -P 4 -I{} bash -c 'one "$1" > ../out/$(basename "$1").res' _ {}
+          cat ../out/*.res | tee -a "$GITHUB_STEP_SUMMARY"
+  sanitize:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy: {fail-fast: false, matrix: {part: [0, 1, 2, 3]}}
+    steps:
+      - uses: actions/checkout@v6
+        with: {persist-credentials: false}
+      - uses: actions/checkout@v6
+        with: {repository: matz/spinel, ref: "${{ env.BASE }}", path: spinel, persist-credentials: false}
+      - uses: ruby/setup-ruby@v1
+        with: {ruby-version: '4.0'}
+      - name: Build with tables that move at every growth
+        working-directory: spinel
         run: |
-          test -f gate.log || exit 0
-          grep -E 'Tests:|Benchmarks:|run-scale:|rubyspec-gate\[|gate:|FAIL|Error [1-9]' gate.log > summary.txt || true
-          cat summary.txt >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          name: gate-${{ matrix.fix }}-${{ github.run_attempt }}
-          path: |
-            summary.txt
-            before.txt
-            gate.log
-          retention-days: 14
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get install -y -qq lld
+          make deps
+          git apply ../patches/move.patch
+          make -j"$(nproc)" build/spinel-san > ../build.log 2>&1 || { tail -30 ../build.log; exit 1; }
+      - name: Compile the corpus
+        working-directory: spinel
+        env: {SPINEL_CLS_MOVE: '1', UBSAN_OPTIONS: 'print_stacktrace=0'}
+        run: |
+          ls test/*.rb benchmark/*.rb packages/*/test/*.rb | awk -v p=${{ matrix.part }} 'NR%4==p' > ../list
+          tools/san_check.sh $(cat ../list) > ../san.txt 2>&1 || true
+          grep san-check: ../san.txt | cut -c1-260 | tee -a "$GITHUB_STEP_SUMMARY"

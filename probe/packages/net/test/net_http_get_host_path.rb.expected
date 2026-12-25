@@ -1,0 +1,5 @@
+Net::HTTPOK
+"GET /a?b=1 HTTP/1.1 nil"
+"GET /c HTTP/1.1 nil"
+"GET /d HTTP/1.1 \"X-A: 1\""
+"GET /d HTTP/1.1 nil"
