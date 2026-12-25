@@ -67,6 +67,42 @@ index e323a165f..9a7b808c8 100644
          nt_node_set_ref(nt, id, "env_arguments", qargs);
          nt_node_set_str(nt, id, "name", "raise");
          nt_node_set_ref(nt, id, "receiver", -1);
+diff --git a/src/analyze_ie.c b/src/analyze_ie.c
+index 2a8bb41be..3c11fd0d8 100644
+--- a/src/analyze_ie.c
++++ b/src/analyze_ie.c
+@@ -1813,6 +1813,7 @@ static void ie_rself_give_self(Compiler *c, int n, int bound) {
+ static int ie_rself_op_write(NodeKind k) {
+   return k == NK_InstanceVariableOperatorWriteNode || k == NK_InstanceVariableOrWriteNode || k == NK_InstanceVariableAndWriteNode;
+ }
++static int ie_new_takes_block(Compiler *c, int id, int recv);
+ /* Is call's block one that runs on the self of the code around it, as an
+    iterator's does: no instance_eval or instance_exec, no lambda or proc
+    literal, and no method of the name that takes a block, which may keep it
+@@ -1820,6 +1821,10 @@ static int ie_rself_op_write(NodeKind k) {
+ static int ie_rself_plain_block_call(Compiler *c, int call) {
+   const NodeTable *nt = c->nt;
+   const char *nm = nt_str(nt, call, "name");
++  /* (`Array.new(n) { }` runs its block at once, where no initialize or self.new of the program's takes it) */
++  int r = nt_ref(nt, call, "receiver");
++  if (r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode && is_array_new(nt_str(nt, r, "name"), nm) &&
++      ie_new_takes_block(c, call, r) <= 0) return 1;
+   if (!nm || is_instance_eval_family(nm) || sp_streq(nm, "lambda") || sp_streq(nm, "proc") || sp_streq(nm, "new") ||
+       sp_streq(nm, "define_method") || sp_streq(nm, "define_singleton_method") || sp_streq(nm, "method_missing") ||
+       sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send"))
+@@ -1890,8 +1895,10 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
+              nt_kind(nt, nt_ref(nt, n, "receiver")) != NK_SelfNode && nt_str(nt, n, "name") &&
+              elab_method_may_be_protected(c, nt_str(nt, n, "name"));
+   /* A method of the rebound object called in an iterator's block goes through the holder too. (`binding` is the
+-     block's own and takes no receiver; a name a top-level def answers too asks the object first, ie_rself_nested_ask) */
+-  int held = selfish && nested == IE_IN_ITERATOR && !ie_rself_cmethod_call(c, n) && !nt_int(nt, n, "rself_maker", 0) &&
++     block's own and takes no receiver; a name a top-level def answers too asks the object first, ie_rself_nested_ask;
++     one that only class methods have is not held, one that a class method has beside an object's is) */
++  int held = selfish && nested == IE_IN_ITERATOR && !nt_int(nt, n, "rself_maker", 0) &&
++             (!ie_rself_cmethod_call(c, n) || (nt_ref(nt, n, "receiver") < 0 && ie_rself_name_selfish(c, nt_str(nt, n, "name")))) &&
+              !sp_streq(nt_str(nt, n, "name"), "binding");
+   int held_top = held && ie_rself_top_only(c, n);
+   if (held_top && (ie_rself_name_hidden(c, nt_str(nt, n, "name")) || ie_rself_has_block(nt, n))) held = 0;
 diff --git a/src/analyze_internal.h b/src/analyze_internal.h
 index 64848b1c2..8341ebe4a 100644
 --- a/src/analyze_internal.h
@@ -79,6 +115,52 @@ index 64848b1c2..8341ebe4a 100644
  /* Scan ENV constant reads once: sets *has_lit if any literal ENV read exists,
     *has_val if any expression other than a direct ENV receiver can hold TY_ENV,
     and (when lit_calls != NULL) collects direct parent CallNodes of literal ENV
+diff --git a/src/call_plan.c b/src/call_plan.c
+index 734d280d5..9228ef409 100644
+--- a/src/call_plan.c
++++ b/src/call_plan.c
+@@ -1439,6 +1439,10 @@ void cplan_root_ahead_free(Compiler *c) {
+   free(c->root_ahead); c->root_ahead = NULL; c->nroot_ahead = c->croot_ahead = 0;
+ }
+ /* See call_plan.h. */
++int cplan_builtin_row_ahead(Compiler *c, int id, const char *name) {
++  return cplan_root_ahead(c, id, name)->nbi > 0;
++}
++/* See call_plan.h. */
+ int cplan_root_default(Compiler *c, int id, const char **ahead, int *ahead_ci, int cap, int *nahead) {
+   const NodeTable *nt = c->nt;
+   const char *name = nt_str(nt, id, "name"), *obj = core_class_name(CORE_OBJECT);
+diff --git a/src/call_plan.h b/src/call_plan.h
+index a4d4da9f0..3fced46a9 100644
+--- a/src/call_plan.h
++++ b/src/call_plan.h
+@@ -1106,6 +1106,8 @@ CplanStringValue cplan_string_value(Compiler *c, int id);
+ /* Object's fallback for receivers no class arm took. A rewritten
+    builtin super bypasses the program method. Returns its scope or -1. */
+ int cplan_object_default(Compiler *c, int id, const char *name);
++/* Does a builtin class with a row of its own, one a boxed value can be of, answer name ahead of Object? */
++int cplan_builtin_row_ahead(Compiler *c, int id, const char *name);
+ /* Whether a reopening on Object or Kernel supplies a fallback for
+    values outside the boxed builtin's domain. */
+ int cplan_poly_root_override(Compiler *c, int id, const char *name);
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index 9c4618e9b..0b8025e4b 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -10465,9 +10465,10 @@ static int emit_poly_builtin_default_at(Compiler *c, int id, int recv, const cha
+   int object_mi = cplan_object_default(c, id, name);
+   if (is_ivar_reflection_name(name) && object_mi >= 0)
+     bt = (TyKind)c->scopes[object_mi].ret;
+-  /* (so is a name no builtin has: the answer recorded for the arm was read before the method's own type settled, an
+-     Integer where `def one(n) = n + 1` came to answer a box) */
+-  else if (object_mi >= 0 && !builtin_object_method_known(name) && !builtin_some_class_answers_ahead_of(name, "Object") &&
++  /* (so is a name no builtin of a value has: the answer recorded for the arm was read before the method's own type
++     settled, an Integer where `def one(n) = n + 1` came to answer a box. A class of CRuby's tables alone, whose
++     instances no box holds, is none: Gem::SourceFetchProblem's `error`) */
++  else if (object_mi >= 0 && !builtin_object_method_known(name) && !cplan_builtin_row_ahead(c, id, name) &&
+            !ty_is_unknown_or_void((TyKind)c->scopes[object_mi].ret))
+     bt = (TyKind)c->scopes[object_mi].ret;
+   /* a writer's arm run for its effect (tr < 0), whose value is its
 diff --git a/src/codegen_call_class.c b/src/codegen_call_class.c
 index f5e8f74a5..6e74f072d 100644
 --- a/src/codegen_call_class.c
@@ -138,6 +220,47 @@ index 7b9d7ada7..42b1c962a 100644
    if (call >= 0 && !an_def_value_used(nt, par, call)) return 0;
    int lv[256];
    int n = method_value_leaves_or_nil(c, (int)(m - c->scopes), lv, 256);
+diff --git a/src/codegen_stmt.c b/src/codegen_stmt.c
+index 882dc5d15..1b60cf8c3 100644
+--- a/src/codegen_stmt.c
++++ b/src/codegen_stmt.c
+@@ -3712,6 +3712,14 @@ static int emit_cond_andor(Compiler *c, int id, TyKind t, Buf *b) {
+   return 1;
+ }
+ 
++/* Does id read a constant the program never defines, or call a method on one
++   (`Gone.at(1).ok?`)? The NameError comes ahead of every call. */
++static int reads_missing_const(Compiler *c, int id) {
++  const NodeTable *nt = c->nt;
++  while (nt_kind(nt, id) == NK_CallNode && nt_ref(nt, id, "receiver") >= 0) id = nt_ref(nt, id, "receiver");
++  return nt_is_const_ref_kind(nt_kind(nt, id)) && const_read_raises(c, id);
++}
++
+ void emit_cond(Compiler *c, int id, Buf *b) {
+   /* A yield whose block, at the site being inlined, ends in a call no class
+      answers: the resolution gate lowers that call to its NoMethodError raise
+@@ -3834,6 +3842,12 @@ void emit_cond(Compiler *c, int id, Buf *b) {
+   if ((ty_is_unknown_or_void(t)) && call_never_returns(c, id)) {
+     buf_puts(b, "(("); emit_expr_for_effect(c, id, b); buf_puts(b, "), 0)"); return;
+   }
++  /* ...and a read of a constant the program never defines, or a call on one
++     (`unless Web::Sock.accept(req)` with its file not required): the
++     NameError comes ahead of the call and of the test */
++  if (ty_is_unknown_or_void(t) && reads_missing_const(c, id)) {
++    buf_puts(b, "(("); emit_expr_for_effect(c, id, b); buf_puts(b, "), 0)"); return;
++  }
+   /* ...and a call no class answers on a boxed receiver (`if account.work`
+      where account is a nil a method returned): its raise */
+   if (t == TY_UNKNOWN && call_unanswered_boxed(c, id)) {
+@@ -9398,7 +9412,7 @@ static void emit_subjless_cond(Compiler *c, int cond, Buf *b) {
+     if (sp_in >= 0) emit_boxed(c, sp_in, b); else buf_puts(b, "sp_box_nil()");
+     buf_puts(b, ")");
+   }
+-  else if (repr_of(c, cond).as_ty == TY_UNKNOWN) emit_expr(c, cond, b);
++  else if (repr_of(c, cond).as_ty == TY_UNKNOWN && !reads_missing_const(c, cond)) emit_expr(c, cond, b);
+   else emit_cond(c, cond, b);
+   buf_puts(b, ")");
+ }
 diff --git a/src/value_pos.c b/src/value_pos.c
 index ef82f6736..52dfc358f 100644
 --- a/src/value_pos.c
@@ -263,6 +386,91 @@ index 000000000..dd2e07fb6
 @@ -0,0 +1,2 @@
 +["black18", "black8"]
 +[]
+diff --git a/test/kept_block_array_new_block_self.rb b/test/kept_block_array_new_block_self.rb
+new file mode 100644
+index 000000000..e7ce5169d
+--- /dev/null
++++ b/test/kept_block_array_new_block_self.rb
+@@ -0,0 +1,22 @@
++# Array.new's block runs at once, on the self an instance_exec gives the kept
++# block around it: it left that block unmarked, and its own calls were refused.
++class Example
++  attr_reader :tag
++  def initialize(tag) = @tag = tag
++  def expect(actual) = (p [tag, actual])
++end
++$list = []
++def it(&block) = $list << block
++module Helpers
++  def client = "abc"
++  def post(client, path) = [client, path]
++end
++include Helpers
++def tag = "main"
++it { expect(Array.new(2) { |i| [i, post(client, "boards")] }) }
++it { expect(Array.new(2) { @tag }) }
++it { expect(Array.new(2) { self.tag }) }
++it { expect(Array.new(1) { Array.new(2) { |i| [i, tag, client] } }) }
++it { expect(Array.new(2) { |i| [1].map { |x| x + i + client.size } }) }
++it { expect(Array.new(2) { |i| next 0 if i == 0; client }) }
++$list.each_with_index { |b, i| Example.new(i).instance_exec(&b) }
+diff --git a/test/kept_block_array_new_block_self.rb.expected b/test/kept_block_array_new_block_self.rb.expected
+new file mode 100644
+index 000000000..3f587c966
+--- /dev/null
++++ b/test/kept_block_array_new_block_self.rb.expected
+@@ -0,0 +1,6 @@
++[0, [[0, ["abc", "boards"]], [1, ["abc", "boards"]]]]
++[1, [1, 1]]
++[2, [2, 2]]
++[3, [[[0, 3, "abc"], [1, 3, "abc"]]]]
++[4, [[4], [5]]]
++[5, [0, "abc"]]
+diff --git a/test/kept_block_iterator_call_beside_class_method.rb b/test/kept_block_iterator_call_beside_class_method.rb
+new file mode 100644
+index 000000000..665c4a557
+--- /dev/null
++++ b/test/kept_block_iterator_call_beside_class_method.rb
+@@ -0,0 +1,24 @@
++# In a kept block's iterator, a call to a method of Object whose name a class
++# method has too is still the self's an instance_exec gives: it was refused.
++class Example
++  def expect(actual) = (p actual)
++end
++class App
++  def self.post(path, x) = "App.post #{path} #{x}"
++  def self.expect(x) = (p [:app, x])
++end
++class Own
++  def expect(actual) = (p actual)
++  def post(a, b) = "own #{a} #{b}"
++end
++$list = []
++def it(&block) = $list << block
++module Helpers
++  def client = "abc"
++  def post(client, path) = [client, path]
++end
++include Helpers
++it { expect(Array.new(2) { post(client, "boards") }) }
++it { expect([1].map { post(client, "boards") }) }
++it { expect([3, 4].each_slice(1).map { |x| post(client, x) }) }
++[Example.new, Own.new, App].each { |o| $list.each { |b| o.instance_exec(&b) } }
+diff --git a/test/kept_block_iterator_call_beside_class_method.rb.expected b/test/kept_block_iterator_call_beside_class_method.rb.expected
+new file mode 100644
+index 000000000..51396fde2
+--- /dev/null
++++ b/test/kept_block_iterator_call_beside_class_method.rb.expected
+@@ -0,0 +1,9 @@
++[["abc", "boards"], ["abc", "boards"]]
++[["abc", "boards"]]
++[["abc", [3]], ["abc", [4]]]
++["own abc boards", "own abc boards"]
++["own abc boards"]
++["own abc [3]", "own abc [4]"]
++[:app, ["App.post abc boards", "App.post abc boards"]]
++[:app, ["App.post abc boards"]]
++[:app, ["App.post abc [3]", "App.post abc [4]"]]
 diff --git a/test/nil_receiver_object_method_other_class.rb b/test/nil_receiver_object_method_other_class.rb
 new file mode 100644
 index 000000000..09865ff5b
@@ -335,3 +543,80 @@ index 000000000..a602990ee
 +"wrong number of arguments (given 1, expected 0)"
 +"Object"
 +"Object 0"
+diff --git a/test/object_method_library_class_name.rb b/test/object_method_library_class_name.rb
+new file mode 100644
+index 000000000..514fb583a
+--- /dev/null
++++ b/test/object_method_library_class_name.rb
+@@ -0,0 +1,16 @@
++# A method of Object of a name only a library class of CRuby's has (`error`,
++# Gem::SourceFetchProblem's), whose answer widens after the call is first
++# read: every receiver got a NoMethodError.
++class Example
++  def expect(actual) = (p actual)
++end
++$list = []
++def it(&block) = $list << block
++module Helpers
++  def error(code, field = nil) = [code, field]
++  def wordy(code, field = 2) = {"code" => code, "field" => field}
++end
++include Helpers
++it { expect(error("a")) }
++it { expect(wordy("x")) }
++$list.each { |b| Example.new.instance_exec(&b) }
+diff --git a/test/object_method_library_class_name.rb.expected b/test/object_method_library_class_name.rb.expected
+new file mode 100644
+index 000000000..2d75d1f2f
+--- /dev/null
++++ b/test/object_method_library_class_name.rb.expected
+@@ -0,0 +1,2 @@
++["a", nil]
++{"code" => "x", "field" => 2}
+diff --git a/test/undefined_constant_call_condition.rb b/test/undefined_constant_call_condition.rb
+new file mode 100644
+index 000000000..cab65deec
+--- /dev/null
++++ b/test/undefined_constant_call_condition.rb
+@@ -0,0 +1,24 @@
++# A constant the program never defines, read or called on in a condition: the
++# NameError comes first. It was refused as a condition of no known type.
++def side(a) = (puts "side #{a}"; a)
++def t1 = (Gone.accept(side(1)) ? "y" : "n")
++def t2 = Gone.new.run { |x| x }.ok? ? 1 : 2
++def t3 = (return 5 if Gone::Deep.new(3).then { it }; 6)
++def t4 = (until Gone.done? do puts "no" end; 1)
++def t5 = (Gone&.accept(1) || "z")
++def t6 = [1, 2].select { |x| Gone.accept(x) }
++def t7 = (case when Gone.accept(1) then 1 else 2 end)
++%i[t1 t2 t3 t4 t5 t6 t7].each do |m|
++  p send(m)
++rescue NameError => e
++  puts "#{m} #{e.message}"
++end
++def t8 = (if Gone then 1 else 2 end)
++def t9 = (case when Gone then 1 else 2 end)
++def t10(on) = (return "unread" unless on; Gone.ok? ? 1 : 2)
++[-> { t8 }, -> { t9 }, -> { t10(true) }].each do |f|
++  p f.call
++rescue NameError => e
++  puts e.message
++end
++puts t10(false)
+diff --git a/test/undefined_constant_call_condition.rb.expected b/test/undefined_constant_call_condition.rb.expected
+new file mode 100644
+index 000000000..03ec3dfa3
+--- /dev/null
++++ b/test/undefined_constant_call_condition.rb.expected
+@@ -0,0 +1,11 @@
++t1 uninitialized constant Gone
++t2 uninitialized constant Gone
++t3 uninitialized constant Gone
++t4 uninitialized constant Gone
++t5 uninitialized constant Gone
++t6 uninitialized constant Gone
++t7 uninitialized constant Gone
++uninitialized constant Gone
++uninitialized constant Gone
++uninitialized constant Gone
++unread

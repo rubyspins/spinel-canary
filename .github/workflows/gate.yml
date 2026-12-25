@@ -1,7 +1,7 @@
 name: Fork gates
 on:
   push:
-    branches: [ci/fork-gates-1225-7]
+    branches: [ci/fork-gates-1225-8]
 permissions:
   contents: read
 env:
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - refusals
+          - app-specs
     env:
       FIX: ${{ matrix.fix }}
     steps:
