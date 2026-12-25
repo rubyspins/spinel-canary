@@ -1,0 +1,468 @@
+diff --git a/builtins/enumerable.rb b/builtins/enumerable.rb
+index 0fc7825b3d..76b27d64b8 100644
+--- a/builtins/enumerable.rb
++++ b/builtins/enumerable.rb
+@@ -520,10 +520,12 @@ module Enumerable
+   def each_with_index
+     if block_given?
+       i = 0
++      # (an #each of the program's gets the block's answer from its yield: a
++      # copy whose receiver may have one ends the walk's block with it,
++      # desugar_ewi_block_answer)
+       each do |x|
+-        r = yield x, i
++        yield x, i
+         i += 1
+-        r
+       end
+       # (an Enumerator's answers what its each answers, Enumerator#each_with_index)
+       __enum_each_answer
+diff --git a/src/analyze.c b/src/analyze.c
+index 311690bd75..b4497a96fd 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -21142,6 +21142,64 @@ static int desugar_ewi_pack_values(Compiler *c) {
+   return changed;
+ }
+ 
++/* What each_with_index's walk hands back to the receiver's #each: the answer
++   of the program's block, as in CRuby. Only an #each of the program's (a
++   reopened builtin's too), or an Enumerator's block, can read it, so only the
++   copy for such a receiver, or a boxed one, keeps it: `yield x, i; i += 1`
++   becomes `r = yield x, i; i += 1; r`. An Array's or a Range's own walk drops
++   the answer, and its block stays a statement, whose last value nothing
++   widens or converts. */
++static int ewi_builtin_each_reopened(Compiler *c) {
++  for (int s = 0; s < c->nscopes; s++) {
++    const Scope *sc = &c->scopes[s];
++    if (sc->name && sp_streq(sc->name, "each") && sc->class_id >= 0 && class_is_prim_reopen(c, sc->class_id)) return 1;
++  }
++  return 0;
++}
++static int desugar_ewi_block_answer(Compiler *c) {
++  NodeTable *nt = (NodeTable *)c->nt;
++  int changed = 0, reopened = -1;
++  int n0 = nt->count;
++  /* (a walk of several values goes through the class's helper, enum_copy_each_bind) */
++  const char *const calls_of[] = { "each", enum_walk_helper(EW_ONE), enum_walk_helper(EW_RAW), NULL };
++  int *calls, ncalls = an_calls_named_any(c, calls_of, n0, &calls);
++  for (int q = 0; q < ncalls; q++) {
++    int id = calls[q];
++    if (nt_kind(nt, id) != NK_CallNode) continue;
++    int blk = nt_ref(nt, id, "block");
++    if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || nt_int(nt, blk, "ewi_answer", 0)) continue;
++    Scope *sc = comp_scope_of(c, id);
++    if (!sc || !sc->name || strncmp(sc->name, "__enum_each_with_index__", 24) != 0) continue;
++    int site = enum_copy_site(c, sc);
++    if (site < 0 || site >= n0 || nt_kind(nt, site) != NK_CallNode) continue;
++    int srecv = nt_ref(nt, site, "receiver");
++    TyKind rt = srecv >= 0 ? infer_type(c, srecv) : TY_UNKNOWN;
++    if (!ty_is_object(rt) && rt != TY_POLY && rt != TY_ENUMERATOR) {
++      if (reopened < 0) reopened = ewi_builtin_each_reopened(c);
++      if (!reopened) continue;
++    }
++    int body = nt_ref(nt, blk, "body");
++    if (body < 0 || nt_kind(nt, body) != NK_StatementsNode) continue;
++    int bn = 0; const int *bb = nt_arr(nt, body, "body", &bn);
++    int at = 0;
++    while (at < bn && nt_kind(nt, bb[at]) != NK_YieldNode) at++;
++    if (at == bn || bn + 1 > 64) continue;
++    int nb[64];
++    memcpy(nb, bb, sizeof(int) * (size_t)bn);
++    int n1 = nt->count;
++    const char *rn = "__ewi_r";
++    nb[at] = te_lvwrite(nt, rn, nb[at]);
++    nb[bn] = te_lvread(nt, rn);
++    nt_node_set_arr(nt, body, "body", nb, bn + 1);
++    nt_node_set_int(nt, blk, "ewi_answer", 1);
++    comp_stamp_scope_from(c, n1, blk);
++    scope_local_intern(sc, rn);
++    changed = 1;
++  }
++  free(calls);
++  return changed;
++}
++
+ /* `obj.map { |x| }` on a user Enumerable whose #each yields SEVERAL values:
+    CRuby hands them to the block, so a one-parameter block binds the first
+    value -- while #select / #find / #sort_by answer the packed element. The
+@@ -59732,6 +59790,7 @@ static void an_fixpoint_pf_rounds(Compiler *c, int optimistic) {
+     ch |= AN_PASS("desugar_fresh_array_map_bang", desugar_fresh_array_map_bang(c));  /* "1 2".split.map! { |s| s.to_i } -> map */
+     ch |= AN_PASS("desugar_multi_yield_map_param", desugar_multi_yield_map_param(c));    /* multi-yield each: map's |x| takes the 1st */
+     ch |= AN_PASS("desugar_ewi_pack_values", desugar_ewi_pack_values(c));          /* multi-yield each: each_with_index packs */
++    ch |= AN_PASS("desugar_ewi_block_answer", desugar_ewi_block_answer(c));        /* a program's each: each_with_index's block hands back its answer */
+     ch |= AN_PASS("desugar_enum_walk_calls", desugar_enum_walk_calls(c));          /* enum.map { break } -> __enumw_map(enum) { } */
+     ch |= AN_PASS("desugar_quant_callable_pattern", desugar_quant_callable_pattern(c));   /* a.any?(a_proc) -> __quantc_any(a, a_proc) */
+     ch |= AN_PASS("desugar_io_enum_via_each", desugar_io_enum_via_each(c));         /* file.select{} -> file.each.select{} */
+diff --git a/src/codegen_call.c b/src/codegen_call.c
+index 3adf4fc93e..5ac9517f2e 100644
+--- a/src/codegen_call.c
++++ b/src/codegen_call.c
+@@ -25378,6 +25378,102 @@ int emit_guard_kind_test(const char *cn, const char *v, Buf *b) {
+   }
+   return 0;
+ }
++
++/* Is emit_poly_isa_test's test for class cid no more than a comparison of the
++   value's cls_id with the ids of classes of the program? Marks them in ids,
++   one byte a class. 0, with none marked, where the test asks anything else: a
++   module, a reopened builtin, an exception, a subclass of Array or Hash. */
++int poly_isa_ids(Compiler *c, int cid, int exact, unsigned char *ids) {
++  if (cid < 0 || cid >= c->nclasses || class_is_builtin_class_reopen(c, cid) || comp_class_is_module(c, &c->classes[cid])) return 0;
++  int first = 1;
++  Buf exc = {0};
++  emit_exc_box_isa_arms(c, cid, "", exact, &first, &exc);
++  free(exc.p);
++  if (!first) return 0;
++  for (int pass = 0; pass < 2; pass++)
++    for (int k = 0; k < c->nclasses; k++) {
++      if (k != cid && !(exact ? visible_as_target(c, k, cid) : class_isa_user(c, k, cid))) continue;
++      if (c->classes[k].ary_root > 0) return 0;
++      if (pass) ids[k] = 1;
++    }
++  return 1;
++}
++
++/* `v.instance_of?(A) || v.is_a?(B) || ...` on one boxed local, as a dispatch
++   the compiler wrote asks it (enum_is_a_chain): a test of the value's class
++   against a set, where one `||` a class nested as deep as the program has
++   classes, and overflowed the C compiler's stack. A few runs of ids are
++   compared, more are looked up in a table. A test that asks more than the
++   class's id is or-ed after it. 0: id is no such chain, or a short one. */
++int emit_class_tests_or(Compiler *c, int id, Buf *b) {
++  enum { MIN_TESTS = 8, MAX_RUNS = 4 };
++  const NodeTable *nt = c->nt;
++  const char *var = NULL;
++  int n = 0, at = id, recv = -1;
++  for (;;) {
++    int more = nt_kind(nt, at) == NK_OrNode;
++    int t = more ? nt_ref(nt, at, "right") : at;
++    const char *nm = nt_kind(nt, t) == NK_CallNode ? nt_str(nt, t, "name") : NULL;
++    if (!nm || !is_kind_query(nm) || !nt_pass_flag(nt, t, NT_PF_BUILTIN_ONLY) || nt_int(nt, t, "iof_rebound", 0) ||
++        nt_ref(nt, t, "block") >= 0 || repr_of(c, t).kind == RK_BOXED || repr_as_ty(c, t) != TY_BOOL) return 0;
++    int argc; const int *argv = call_args(nt, t, &argc);
++    int rv = nt_ref(nt, t, "receiver");
++    const char *vn = rv >= 0 && nt_kind(nt, rv) == NK_LocalVariableReadNode ? nt_str(nt, rv, "name") : NULL;
++    if (argc != 1 || nt_kind(nt, argv[0]) != NK_ConstantReadNode || !nt_int(nt, argv[0], "class_test", 0) ||
++        !vn || (var && !sp_streq(var, vn)) || repr_of(c, rv).kind != RK_BOXED || repr_as_ty(c, rv) != TY_POLY ||
++        kind_query_to_dispatch(c, t, nm, TY_POLY)) return 0;
++    var = vn; recv = rv; n++;
++    if (!more) break;
++    at = nt_ref(nt, at, "left");
++  }
++  if (n < MIN_TESTS) return 0;
++  unsigned char *ids = calloc((size_t)c->nclasses + 1, 1);
++  if (!ids) return 0;
++  Buf rest = {0}, pre = {0};
++  at = id;
++  for (int k = 0; k < n; k++) {
++    int t = k < n - 1 ? nt_ref(nt, at, "right") : at;
++    if (k < n - 1) at = nt_ref(nt, at, "left");
++    int argc, cid = -1; const int *argv = call_args(nt, t, &argc);
++    char q[192];
++    if (isa_match_class(c, argv[0], q, sizeof q, &cid) &&
++        poly_isa_ids(c, cid, is_instance_of_query(nt_str(nt, t, "name")), ids)) continue;
++    buf_puts(&rest, " || ");
++    Buf *sv = g_pre; g_pre = &pre; emit_expr(c, t, &rest); g_pre = sv;
++  }
++  int runs = 0;
++  for (int k = 0; k < c->nclasses; k++) if (ids[k] && !(k && ids[k - 1])) runs++;
++  if (runs == 0 || (pre.p && pre.p[0])) { free(ids); free(rest.p); free(pre.p); return 0; }
++  int tv = ++g_tmp;
++  buf_printf(b, "({ sp_RbVal _t%d = ", tv); emit_expr(c, recv, b); buf_puts(b, "; ");
++  if (runs > MAX_RUNS) {
++    buf_printf(b, "static const unsigned char _cs%d[] = {", tv);
++    for (int k = 0; k < c->nclasses; k += 8) {
++      int bits = 0;
++      for (int j = 0; j < 8 && k + j < c->nclasses; j++) bits |= ids[k + j] << j;
++      buf_printf(b, "%s%d", k ? "," : "", bits);
++    }
++    buf_puts(b, "}; ");
++  }
++  buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && ", tv);
++  if (runs > MAX_RUNS)
++    buf_printf(b, "(unsigned)_t%d.cls_id < %du && (_cs%d[_t%d.cls_id >> 3] >> (_t%d.cls_id & 7) & 1)", tv, c->nclasses, tv, tv, tv);
++  else {
++    const char *sep = "(";
++    for (int k = 0; k < c->nclasses; k++) {
++      if (!ids[k] || (k && ids[k - 1])) continue;
++      int e = k; while (e + 1 < c->nclasses && ids[e + 1]) e++;
++      if (e == k) buf_printf(b, "%s_t%d.cls_id == %d", sep, tv, k);
++      else buf_printf(b, "%s(_t%d.cls_id >= %d && _t%d.cls_id <= %d)", sep, tv, k, tv, e);
++      sep = " || ";
++    }
++    buf_puts(b, ")");
++  }
++  buf_printf(b, ")%s; })", rest.p ? rest.p : "");
++  free(ids); free(rest.p); free(pre.p);
++  return 1;
++}
++
+ /* The runtime test for `<poly value v> is_a? <class named cn>` (exact: the
+    instance_of? form, no ancestry). Shared by is_a?/kind_of?/instance_of? and by
+    `Klass === poly`, which used to carry its own shorter copy of the table and
+diff --git a/src/codegen_call_arms.h b/src/codegen_call_arms.h
+index 05d9ea8c40..001e7d9efe 100644
+--- a/src/codegen_call_arms.h
++++ b/src/codegen_call_arms.h
+@@ -118,6 +118,9 @@ void emit_bigint_operand(Compiler *c, int node, Buf *b);
+ int cmp_operand_may_be_nil(Compiler *c, int id);
+ int emit_guard_kind_test(const char *cn, const char *v, Buf *b);
+ int emit_poly_isa_test(Compiler *c, const char *cn, int cid, const char *v, int exact, Buf *b);
++int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt);
++int poly_isa_ids(Compiler *c, int cid, int exact, unsigned char *ids);
++int emit_class_tests_or(Compiler *c, int id, Buf *b);
+ void emit_pre_root(Compiler *c, TyKind t, int tmp);
+ int emit_scalar_class_test(Compiler *c, int node, TyKind t, const char *cn, int mod, int exact, Buf *b);
+ int hoist_boxed_rooted(Compiler *c, int node);
+diff --git a/src/codegen_call_operator.c b/src/codegen_call_operator.c
+index 59f8383bbb..eff1a90161 100644
+--- a/src/codegen_call_operator.c
++++ b/src/codegen_call_operator.c
+@@ -605,7 +605,7 @@ static int kind_query_overridden(Compiler *c, int id, const char *name) {
+    the dispatch's arms reach it, and answer every other value with the
+    builtin test -- by emitting this same call again as its builtin arm
+    (g_pd_skip), which the tests below are then for. */
+-static int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt) {
++int kind_query_to_dispatch(Compiler *c, int id, const char *name, TyKind rt) {
+   return rt == TY_POLY && g_arm.pd_skip != id && kind_query_overridden(c, id, name);
+ }
+ 
+diff --git a/src/codegen_expr.c b/src/codegen_expr.c
+index 6740ebb8be..9b002de461 100644
+--- a/src/codegen_expr.c
++++ b/src/codegen_expr.c
+@@ -6524,6 +6524,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
+     /* (both operands Booleans at this site and the chain's own type is a Boolean too: another site's block
+        value, which the cached type unifies, makes it boxed, and the flat C `&&` answers an int) */
+     if (lt == TY_BOOL && repr_as_ty(c, right) == TY_BOOL && res == TY_BOOL) {
++      if (!is_and && emit_class_tests_or(c, id, b)) return 1;
+       /* Capture the right operand's prelude: an object subexpression there
+          (`a && b.c == x`) hoists a GC-rooted temp that must run inside the
+          short-circuit, not above the whole chain (issue #1773). No prelude ->
+diff --git a/test/each_with_index_answer.rb b/test/each_with_index_answer.rb
+new file mode 100644
+index 0000000000..c6cfa62669
+--- /dev/null
++++ b/test/each_with_index_answer.rb
+@@ -0,0 +1,35 @@
++# What each_with_index hands back to the receiver's each: the block's answer,
++# from a program's each or an Enumerator's block, wherever the receiver is read.
++class Source
++  include Enumerable
++  def initialize(*a) = @a = a
++  def each
++    @a.each { |x| puts "fed #{yield(x).inspect}" }
++    self
++  end
++end
++
++class Pairs
++  include Enumerable
++  def each
++    puts "pair #{yield(1, 2).inspect}"
++    puts "pair #{yield(3, 4).inspect}"
++  end
++end
++
++Source.new(5, 6).each_with_index { |x, i| x * 10 + i }
++Source.new("a").each_with_index { |x, i| "#{x}#{i}" }
++Source.new(1, 2, 3).each_with_index { |x, i| next :odd if x.odd?; x }
++Pairs.new.each_with_index { |x, i| [x, i] }
++
++e = Enumerator.new { |y| puts "got #{y.yield(7).inspect}"; puts "got #{y.yield(8).inspect}" }
++e.each_with_index { |x, i| x + i }
++
++[Source.new(1, 2), [3, 4], { k: 1 }, (5..6)].each do |s|
++  s.each_with_index { |x, i| p [x, i]; i.zero? ? nil : "last" }
++end
++
++# an Array's walk drops the answer
++out = []
++[4, 5].each_with_index { |x, i| out << x * i }
++p out
+diff --git a/test/each_with_index_answer.rb.expected b/test/each_with_index_answer.rb.expected
+new file mode 100644
+index 0000000000..f3a41fea3c
+--- /dev/null
++++ b/test/each_with_index_answer.rb.expected
+@@ -0,0 +1,20 @@
++fed 50
++fed 61
++fed "a0"
++fed :odd
++fed 2
++fed :odd
++pair [[1, 2], 0]
++pair [[3, 4], 1]
++got 7
++got 9
++[1, 0]
++fed nil
++[2, 1]
++fed "last"
++[3, 0]
++[4, 1]
++[[:k, 1], 0]
++[5, 0]
++[6, 1]
++[0, 5]
+diff --git a/test/each_with_index_reopened_each.rb b/test/each_with_index_reopened_each.rb
+new file mode 100644
+index 0000000000..ee22f3a4d8
+--- /dev/null
++++ b/test/each_with_index_reopened_each.rb
+@@ -0,0 +1,11 @@
++class Array
++  def each
++    i = 0
++    while i < size
++      puts "arr #{yield(self[i]).inspect}"
++      i += 1
++    end
++    self
++  end
++end
++[1, 2].each_with_index { |x, i| x * 10 + i }
+diff --git a/test/each_with_index_reopened_each.rb.expected b/test/each_with_index_reopened_each.rb.expected
+new file mode 100644
+index 0000000000..8360f8035a
+--- /dev/null
++++ b/test/each_with_index_reopened_each.rb.expected
+@@ -0,0 +1,2 @@
++arr 10
++arr 21
+diff --git a/test/load_graph/record_extents_main.rb.load-record b/test/load_graph/record_extents_main.rb.load-record
+index 70c3d4411d..9fd58bca28 100644
+--- a/test/load_graph/record_extents_main.rb.load-record
++++ b/test/load_graph/record_extents_main.rb.load-record
+@@ -131,10 +131,10 @@ block proc line 101: later
+ block define_singleton_method line 110: later
+ block define_singleton_method line 111: later
+ block define_method line 112: later
+-block each line 523: assumed
+-block lambda line 546: later
+-block new line 553: later
+-block each line 555: assumed
++block each line 526: assumed
++block lambda line 548: later
++block new line 555: later
++block each line 557: assumed
+ class K: body#5
+ class G: body#27
+ class H: body#60
+@@ -230,7 +230,7 @@ extent block define_method line 112: from=#106 sure=never count=many kept=yes
+ extent region line 1: from=#11 sure=#11 count=once kept=no
+ extent def lib_m line 1: from=never sure=never count=zero kept=no
+ extent def __enum_each_with_index__0 line 520: from=never sure=never count=zero kept=no
+-extent block each line 523: from=never sure=never count=zero kept=no
+-extent block lambda line 546: from=never sure=never count=zero kept=yes
+-extent block new line 553: from=never sure=never count=zero kept=yes
+-extent block each line 555: from=never sure=never count=zero kept=no
++extent block each line 526: from=never sure=never count=zero kept=no
++extent block lambda line 548: from=never sure=never count=zero kept=yes
++extent block new line 555: from=never sure=never count=zero kept=yes
++extent block each line 557: from=never sure=never count=zero kept=no
+diff --git a/test/poly_index_many_classes.rb b/test/poly_index_many_classes.rb
+new file mode 100644
+index 0000000000..c30b11dcc8
+--- /dev/null
++++ b/test/poly_index_many_classes.rb
+@@ -0,0 +1,79 @@
++# A block index on a value of any class asks whether the value is an instance
++# of a class without Enumerable: one test of a set of classes, where it was one
++# `||` a class, nested as deep as the program has classes.
++class Shelf
++  def index = yield(2) ? "shelf" : nil
++end
++class Rack < Shelf; end
++
++class K00; def id = 0; end
++module M00; end
++class K01; def id = 1; end
++class K02; def id = 2; end
++class K03; def id = 3; end
++module M03; end
++class K04; def id = 4; end
++class K05; def id = 5; end
++class K06; def id = 6; end
++module M06; end
++class K07; def id = 7; end
++class K08; def id = 8; end
++class K09; def id = 9; end
++module M09; end
++class K10; def id = 10; end
++class K11; def id = 11; end
++class K12; def id = 12; end
++module M12; end
++class K13; def id = 13; end
++class K14; def id = 14; end
++class K15; def id = 15; end
++module M15; end
++class K16; def id = 16; end
++class K17; def id = 17; end
++class K18; def id = 18; end
++module M18; end
++class K19; def id = 19; end
++class K20; def id = 20; end
++class K21; def id = 21; end
++module M21; end
++class K22; def id = 22; end
++class K23; def id = 23; end
++class K24; def id = 24; end
++module M24; end
++class K25; def id = 25; end
++class K26; def id = 26; end
++class K27; def id = 27; end
++module M27; end
++class K28; def id = 28; end
++class K29; def id = 29; end
++class K30; def id = 30; end
++module M30; end
++class K31; def id = 31; end
++class K32; def id = 32; end
++class K33; def id = 33; end
++module M33; end
++class K34; def id = 34; end
++class K35; def id = 35; end
++class K36; def id = 36; end
++module M36; end
++class K37; def id = 37; end
++class K38; def id = 38; end
++class K39; def id = 39; end
++module M39; end
++class List < Array; end
++class Oops < StandardError; end
++class Bag
++  include Enumerable
++  def each = yield(2)
++end
++ALL = [K00.new, K01.new, K02.new, K03.new, K04.new, K05.new, K06.new, K07.new, K08.new, K09.new, K10.new, K11.new, K12.new, K13.new, K14.new, K15.new, K16.new, K17.new, K18.new, K19.new, K20.new, K21.new, K22.new, K23.new, K24.new, K25.new, K26.new, K27.new, K28.new, K29.new, K30.new, K31.new, K32.new, K33.new, K34.new, K35.new, K36.new, K37.new, K38.new, K39.new]
++
++def place(v)
++  v.index { |x| x == 2 }.inspect
++rescue NoMethodError
++  "none"
++end
++
++puts place([1, 2]), place([3]), place(Shelf.new), place(Rack.new), place(List.new([5, 2]))
++puts place(Oops.new("x")), place(Bag.new), place(nil), place(7), place({2 => 3})
++p ALL.map { |k| place(k) }.uniq, ALL.sum(&:id)
+diff --git a/test/poly_index_many_classes.rb.expected b/test/poly_index_many_classes.rb.expected
+new file mode 100644
+index 0000000000..18f9b16f8b
+--- /dev/null
++++ b/test/poly_index_many_classes.rb.expected
+@@ -0,0 +1,12 @@
++1
++nil
++"shelf"
++"shelf"
++1
++none
++none
++none
++none
++none
++["none"]
++780
