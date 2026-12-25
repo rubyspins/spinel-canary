@@ -1,0 +1,176 @@
+diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
+index 7dffcd5969..500d9a64ba 100644
+--- a/lib/sp_poly_cold.c
++++ b/lib/sp_poly_cold.c
+@@ -3758,6 +3758,12 @@ static int sp_process_redirect_slot(sp_RbVal key) {
+   return strcmp(name, "in") == 0 ? 0 : strcmp(name, "out") == 0 ? 1 :
+          strcmp(name, "err") == 0 ? 2 : -1;
+ }
++/* Does the key of an option name descriptors to redirect (`:out`, 2, an IO, an Array of them)? The others (`:umask`,
++   `:pgroup`, `:rlimit_cpu`) take values of their own. */
++static int sp_process_redirect_key(sp_RbVal key) {
++  return sp_rbval_is_array(key) || key.tag == SP_TAG_INT || key.tag == SP_TAG_BIGINT || sp_process_redirect_slot(key) >= 0 ||
++         (key.tag == SP_TAG_OBJ && key.cls_id == SP_BUILTIN_IO);
++}
+ /* An Integer past a C int as a descriptor: CRuby's RangeError within its Fixnum range (-2**62 to 2**62 - 1) and
+    ArgumentError with the message of its position beyond it. The copies this spawn made for its earlier slots are
+    released first when owned is given. */
+@@ -3955,8 +3961,7 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
+     if (value.tag == SP_TAG_NIL && (group || key.tag != SP_TAG_SYM || sp_process_redirect_slot(key) >= 0))
+       sp_raise_cls("ArgumentError", "wrong exec redirect action");
+     /* (CRuby converts a redirect's key and value as it reads the options, ahead of opening or copying a descriptor) */
+-    if (group || key.tag == SP_TAG_INT || key.tag == SP_TAG_BIGINT || sp_process_redirect_slot(key) >= 0 ||
+-        (key.tag == SP_TAG_OBJ && key.cls_id == SP_BUILTIN_IO)) {
++    if (sp_process_redirect_key(key)) {
+       for (sp_int i = 0; i < members; i++) (void)sp_process_past_std_fd(group ? sp_poly_arr_get(key, i) : key);
+       sp_process_fd_past_check(value, NULL, "wrong exec redirect action");
+       if (sp_rbval_is_array(value) && sp_poly_length(value) == 2 && sp_poly_arr_get(value, 0).tag == SP_TAG_SYM &&
+@@ -4012,6 +4017,8 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
+     sp_RbVal key, value;
+     sp_poly_hash_pair(opts, j, &key, &value);
+     if (value.tag != SP_TAG_INT || value.v.i <= 2 || value.v.i >= 0x7fffffff) continue;
++    /* (the number of `umask: 18` or `rlimit_cpu: 10` is no descriptor) */
++    if (!sp_process_redirect_key(key)) continue;
+     if (fcntl((int)value.v.i, F_GETFD) < 0) sp_raise_cls("Errno::EBADF", "Bad file descriptor");
+     sp_process_name_fd(value.v.i);
+     if (value.v.i >= sp_process_dup_floor) sp_process_dup_floor = (int)value.v.i + 1;
+diff --git a/lib/sp_process.c b/lib/sp_process.c
+index dda7b11d31..ab1024560d 100644
+--- a/lib/sp_process.c
++++ b/lib/sp_process.c
+@@ -49,6 +49,7 @@
+  *                      opens a path itself, so no fd of these is the
+  *                      parent's to close.
+  *  [11] close_others - true marks unredirected descriptors past 2 close-on-exec.
++ *  [12] umask        - Integer the child's umask is set to; nil keeps the parent's.
+  *
+  * An IO value in opts[0..2] is resolved to its fd by the codegen (which
+  * has access to sp_File_fileno); a String value reaches the runtime
+@@ -66,6 +67,7 @@
+ #include <string.h>
+ #include <sys/resource.h>
+ #include <sys/types.h>
++#include <sys/stat.h>
+ #include <sys/wait.h>
+ #include <unistd.h>
+ #include <errno.h>
+@@ -76,7 +78,6 @@
+ 
+ #if defined(_WIN32)
+ #include <spawn.h>
+-#include <sys/stat.h>
+ #else
+ #include <dirent.h>
+ #include <poll.h>
+@@ -427,7 +428,7 @@ static int slot_to_fd(sp_RbVal v) {
+ /* The options of a spawn or an exec, read from the array the generated
+    program builds (the slots at the top of this file): the descriptors of
+    the three standard streams, -1 for one left as it is; the process group;
+-   the rlimits; the directory; the environment Hash and unsetenv_others. */
++   the rlimits; the umask; the directory; the environment Hash and unsetenv_others. */
+ typedef struct {
+   int in_fd, out_fd, err_fd;
+   int pgroup;                /* 0 inherit, 1 new, >1 the pgid */
+@@ -437,6 +438,7 @@ typedef struct {
+   sp_RbVal env;              /* nil for none */
+   int unsetenv_others;
+   int close_limit;            /* exclusive upper bound for close_others, 0 when off */
++  int umask_val;              /* -1 for none */
+   /* the descriptors past 2 (slot 10), in the order of the options */
+   int nx;
+   int xdst[SP_SPAWN_X_MAX];          /* the descriptor of the child */
+@@ -546,6 +548,10 @@ static void spawn_opts_read(sp_RbVal opts_box, sp_spawn_opts *o, int *owned) {
+     if (limit < 0) sp_process_spawn_fail(owned, "RuntimeError", "cannot determine open file limit");
+     o->close_limit = limit > INT_MAX ? INT_MAX : (int)limit;
+   }
++  sp_RbVal um = opts->len > 12 ? opts->data[12] : sp_box_nil();
++  if (um.tag != SP_TAG_NIL && um.tag != SP_TAG_INT)
++    sp_process_spawn_fail(owned, "TypeError", "umask must be Integer");
++  o->umask_val = um.tag == SP_TAG_INT ? (int)(um.v.i & 0777) : -1;
+   if (o->env.tag != SP_TAG_NIL) sp_spawn_env_check(o->env, owned);
+ 
+   /* Slot 10: the descriptors past 2, six values each. The paths stay the
+@@ -714,7 +720,7 @@ static int spawn_close_others(int limit) {
+ }
+ 
+ /* Apply the options to this process: the directory, the rlimits, the
+-   process group, then the redirections, in the order the forked child of a
++   umask, the process group, then the redirections, in the order the forked child of a
+    spawn has always made them. The sources of the redirections are closed in
+    a child (for_exec 0); an exec marks them close-on-exec instead, so a
+    failed exec still has them. 0, or -1 with errno set and *which 1 for a
+@@ -735,6 +741,7 @@ static int spawn_opts_apply(sp_spawn_opts *o, int for_exec, int *which) {
+     setrlimit(RLIMIT_AS, &rl);
+   }
+ #endif
++  if (o->umask_val >= 0) umask((mode_t)o->umask_val);
+   if (o->pgroup == 1) setpgid(0, 0);
+   else if (o->pgroup > 1) setpgid(0, o->pgroup);
+   if (apply_redirect(0, o->in_fd) != 0 || apply_redirect(1, o->out_fd) != 0 ||
+diff --git a/src/codegen_call_module.c b/src/codegen_call_module.c
+index bb01899c04..433f1a395a 100644
+--- a/src/codegen_call_module.c
++++ b/src/codegen_call_module.c
+@@ -2774,7 +2774,7 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable
+              the LAST arg is treated as opts only if it is a Hash literal.
+              The opts hash is unpacked at the call site: for each known key
+              (:in, :out, :err, :pgroup, :rlimit_cpu, :rlimit_as, :chdir,
+-             :unsetenv_others, :close_others) we
++             :unsetenv_others, :close_others, :umask) we
+              emit a sp_poly_hash_get_pair_val call, resolve the value to a
+              primitive (Integer fd, true, Integer, String), and push it into
+              a flat PolyArray. The runtime (sp_process_spawn) takes the
+@@ -2954,6 +2954,9 @@ int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable
+             int found = ++g_tmp;
+             buf_printf(b, " { sp_bool _t%d; sp_PolyArray_push(_t%d, sp_poly_hash_get_pair_val(_t%d, "
+                           "sp_box_sym(sp_sym_intern(\"close_others\")), &_t%d)); }", found, topts, tlast, found);
++            /* Slot 12: umask, absent the same way. */
++            buf_printf(b, " { sp_bool _t%d; sp_PolyArray_push(_t%d, sp_poly_hash_get_pair_val(_t%d, "
++                          "sp_box_sym(sp_sym_intern(\"umask\")), &_t%d)); }", found, topts, tlast, found);
+           }
+           if (is_exec)   /* Kernel#exec: the process becomes the command, with the options applied to it, or raises its Errno */
+             buf_printf(b, " sp_process_exec(_t%d, sp_box_poly_array(_t%d), sp_box_poly_array(_t%d)); sp_int _r = 0;", tcmd, targs, topts);
+diff --git a/test/process_spawn_number_options.rb b/test/process_spawn_number_options.rb
+new file mode 100644
+index 0000000000..85cb7c8aa2
+--- /dev/null
++++ b/test/process_spawn_number_options.rb
+@@ -0,0 +1,22 @@
++# The number an option of spawn takes for itself is no descriptor to redirect to.
++def status(pid) = Process.waitpid2(pid)[1].exitstatus
++
++p status(Process.spawn("sh", "-c", "exit 4", rlimit_cpu: 10))
++File.umask(0o022)
++p status(Process.spawn("sh", "-c", "test $(umask) = 0077 && exit 5", umask: 63))
++p status(Process.spawn("sh", "-c", "exit 6", in: File::NULL, out: File::NULL, err: File::NULL, rlimit_cpu: 10, umask: 18))
++p status(Process.spawn("sh", "-c", "test $(umask) = 0022 && exit 8"))
++p system("exit 0", rlimit_cpu: 10)
++p system("test $(umask) = 0077", umask: 63, out: File::NULL)
++
++def run(name, seconds, *args)
++  status(Process.spawn(name, *args, out: File::NULL, rlimit_cpu: seconds.to_i))
++end
++p run("sh", 10.0, "-c", "exit 7")
++
++# A redirect to a descriptor that is not open still raises.
++[{out: 97}, {2 => 97}, {[:out, :err] => 97}].each do |options|
++  Process.spawn("sh", "-c", "exit 0", **options)
++rescue Errno::EBADF => e
++  puts e.class
++end
+diff --git a/test/process_spawn_number_options.rb.expected b/test/process_spawn_number_options.rb.expected
+new file mode 100644
+index 0000000000..6bc92eea42
+--- /dev/null
++++ b/test/process_spawn_number_options.rb.expected
+@@ -0,0 +1,10 @@
++4
++5
++6
++8
++true
++true
++7
++Errno::EBADF
++Errno::EBADF
++Errno::EBADF

@@ -4,13 +4,13 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1225-21]
+    branches: [ci/fork-gates-1225-22]
 permissions:
   contents: read
 env:
   CC: clang
-  TEST_SHARDS: 5
-  SPEC_SHARDS: 2
+  TEST_SHARDS: 3
+  SPEC_SHARDS: 4
   LEGS: gate-test gate-bench gate-optcarrot gate-rubyboy gate-compile-time gate-pkg-ondemand gate-props gate-method-table gate-mcu-defines
 jobs:
   gate:
@@ -22,10 +22,9 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - class-tests-or-set@7783a8c658624987a17529aa9d43abe7e44e7f15
-          - safe-nav-own-method-answer@7783a8c658624987a17529aa9d43abe7e44e7f15
-          - unmodified@7783a8c658624987a17529aa9d43abe7e44e7f15
-        leg: [test-1, test-2, test-3, test-4, test-5, spec-1, spec-2, props, rest]
+          - spawn-number-options@0e1d0ba6dd6210b5e33c8f56f32d66f6e5f423cb
+          - env-default-widened@0e1d0ba6dd6210b5e33c8f56f32d66f6e5f423cb
+        leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest]
     env:
       FIXAT: ${{ matrix.fix }}
       LEG: ${{ matrix.leg }}

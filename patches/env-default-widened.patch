@@ -1,0 +1,166 @@
+diff --git a/src/analyze.c b/src/analyze.c
+index b3ed35ceca..4188ab1a87 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -65842,6 +65842,7 @@ static void an_phase_enum_late(Compiler *c) {
+   refuse_deferred_splat_forwards(c);
+   int any = AN_PASS("desugar_poly_to_h_block_late", desugar_poly_to_h_block_late(c));
+   any |= AN_PASS("desugar_builtin_enum_calls_late", desugar_builtin_enum_calls(c));
++  any |= AN_PASS("undo_env_enum", undo_env_enum(c));   /* (on a variable the backstops widened since the first run) */
+   any |= AN_PASS("desugar_env_call_recv_hold", desugar_env_call_recv_hold(c));   /* (ahead of the enumeration: the call it holds is then one on a variable) */
+   any |= AN_PASS("desugar_env_enum_late", desugar_env_enum(c));   /* a variable holding ENV, its type settled */
+   if (!any) { g_enum_late = 0; return; }
+@@ -65870,6 +65871,7 @@ static void an_phase_enum_late(Compiler *c) {
+       break;
+     }
+     int more = AN_STEP("desugar_builtin_enum_calls", desugar_builtin_enum_calls(c));
++    more |= AN_STEP("undo_env_enum", undo_env_enum(c));
+     /* (and ENV's, on a local a held receiver made, typed now: desugar_env_call_recv_hold) */
+     more |= AN_STEP("desugar_env_enum", desugar_env_enum(c));
+     if (!more) break;
+diff --git a/src/analyze_desugar.c b/src/analyze_desugar.c
+index 276c77d39f..f570286002 100644
+--- a/src/analyze_desugar.c
++++ b/src/analyze_desugar.c
+@@ -8405,6 +8405,38 @@ int env_answers_name(const char *n) {
+ static int env_enum_call_name(const char *nm) {
+   return env_enum_method(nm) || sp_streq(nm, "fetch");
+ }
++/* Give a call moved onto ENV's snapshot its variable back where the variable widened after: a parameter defaulting to
++   ENV (`def find_proxy(env = ENV)`) that a send of a run-time name binds only once a backstop typed the send's own
++   receiver. The boxed read asks at the call whether the value is ENV (emit_call_env_box_read). Only a call the rewrite
++   left as it was, with no block, and of a name the boxed read answers as the snapshot does: any other is refused
++   (an_env_value_recv_check). */
++int undo_env_enum(Compiler *c) {
++  static const char *const M[] = { "keys", "values", "to_h", "to_hash", "to_a", "empty?", "key", "assoc", "rassoc",
++                                   "slice", "except", "value?", "has_value?", "invert", NULL };
++  NodeTable *nt = (NodeTable *)c->nt;
++  int changed = 0;
++  NT_FOREACH_KIND(nt, NK_CallNode, id) {
++    int recv = nt_int(nt, id, "env_value_recv", 0) - 1, snap = nt_ref(nt, id, "receiver");
++    const char *nm = nt_str(nt, id, "name");
++    if (recv < 0 || !nm || !str_in(nm, M) || nt_ref(nt, id, "block") >= 0 || infer_type(c, recv) == TY_ENV) continue;
++    if (snap < 0 || nt_kind(nt, snap) != NK_CallNode || !sp_streq(nt_str(nt, snap, "name"), "__env_to_h")) continue;
++    int an = 0;
++    const int *av = nt_call_args(nt, id, &an);
++    for (int k = 0; k < an; k++) {
++      nt_node_set_int(nt, av[k], "env_key", 0);
++      int sx = nt_kind(nt, av[k]) == NK_SplatNode ? nt_ref(nt, av[k], "expression") : -1, sn = 0;
++      const int *sv = sx >= 0 && nt_kind(nt, sx) == NK_ArrayNode ? nt_arr(nt, sx, "elements", &sn) : NULL;
++      for (int e = 0; e < sn; e++) nt_node_set_int(nt, sv[e], "env_key", 0);
++    }
++    nt_node_set_int(nt, id, "env_snapshot", 0);
++    nt_node_set_int(nt, id, "env_value_recv", 0);
++    nt_node_set_ref(nt, id, "receiver", recv);
++    const char *own = nt_str(nt, id, "env_name");
++    if (own) nt_node_set_str(nt, id, "name", own);
++    changed = 1;
++  }
++  return changed;
++}
+ int desugar_env_enum(Compiler *c) {
+   NodeTable *nt = (NodeTable *)c->nt;
+   int changed = 0;
+@@ -8479,6 +8511,7 @@ int desugar_env_enum(Compiler *c) {
+         int ea[2] = { ecn, emn };
+         int eargs = ast_args(nt, ea, 2);
+         nt_node_set_int(nt, id, "env_snapshot", 1);
++        if (!lit) nt_node_set_int(nt, id, "env_value_recv", recv + 1);
+         nt_node_set_ref(nt, id, "env_arguments", qargs);
+         nt_node_set_str(nt, id, "name", "raise");
+         nt_node_set_ref(nt, id, "receiver", -1);
+@@ -8554,7 +8587,9 @@ int desugar_env_enum(Compiler *c) {
+       }
+       else nt_node_set_ref(nt, id, "receiver", snap);
+     }
+-    /* aliases the hash surface spells differently */
++    /* aliases the hash surface spells differently (undo_env_enum gives the
++       call its own name back) */
++    if (sp_streq(nm, "to_hash") || sp_streq(nm, "value?")) nt_node_set_str(nt, id, "env_name", nm);
+     if (sp_streq(nm, "to_hash")) nt_node_set_str(nt, id, "name", "to_h");
+     else if (sp_streq(nm, "entries")) nt_node_set_str(nt, id, "name", "to_a");
+     else if (sp_streq(nm, "value?")) nt_node_set_str(nt, id, "name", "has_value?");
+diff --git a/src/analyze_internal.h b/src/analyze_internal.h
+index 08bdd84590..d2bb8d8852 100644
+--- a/src/analyze_internal.h
++++ b/src/analyze_internal.h
+@@ -1598,6 +1598,7 @@ int exc_ctor_class(Compiler *c, int id, int ci);
+ /* The class self is at call id, in a class method or a class body; else -1 */
+ int exc_ctor_self_class(Compiler *c, int id);
+ int desugar_env_enum(Compiler *c);
++int undo_env_enum(Compiler *c);   /* a call on ENV's snapshot back onto its variable, which widened after */
+ /* Scan ENV constant reads once: sets *has_lit if any literal ENV read exists,
+    *has_val if any expression other than a direct ENV receiver can hold TY_ENV,
+    and (when lit_calls != NULL) collects direct parent CallNodes of literal ENV
+diff --git a/test/env_default_param_widened_late.rb b/test/env_default_param_widened_late.rb
+new file mode 100644
+index 0000000000..637541de9e
+--- /dev/null
++++ b/test/env_default_param_widened_late.rb
+@@ -0,0 +1,50 @@
++# A parameter that defaults to ENV, which a send of a run-time name binds only once the send's own receiver is typed,
++# after the calls on the parameter were made ones on ENV: they are the parameter's again.
++ENV["ZZ_PROXY"] = "one"
++class Options
++  def self.with(options, &block) = options.instance_eval(&block)
++end
++class Fields
++  def initialize(expected) = @expected = expected
++  def matches?(actual)
++    @expected.all? do |name, value|
++      got = actual.public_send(name)
++      value.is_a?(Fields) ? value.matches?(got) : got == value
++    end
++  end
++end
++class Predicate
++  def initialize(name, args)
++    @name = name
++    @args = args
++  end
++  def matches?(actual)
++    actual.public_send(@name, *@args) ? true : false
++  end
++end
++class Wishes
++  def method_missing(name, *args) = Predicate.new(name, args)
++  def respond_to_missing?(name, all = false) = true
++end
++class Site
++  def proxies(env = ENV) = env.keys.select { |key| key.start_with?("ZZ_") }
++  def values(env = ENV) = env.values.include?("one")
++  def pairs(env = ENV) = [env.to_a.assoc("ZZ_PROXY"), env.assoc("ZZ_PROXY"), env.rassoc("one"), env.slice("ZZ_PROXY")]
++  def names(env = ENV) = [env.key("one"), env.invert["one"], env.to_h["ZZ_PROXY"], env.to_hash["ZZ_PROXY"]]
++  def tests(env = ENV) = [env.empty?, env.value?("one"), env.has_value?("two"), env.except("ZZ_PROXY").key?("ZZ_PROXY")]
++end
++# (a program's object answers with its own value? and to_hash, not the names ENV's snapshot takes for them)
++class Box
++  def value?(v) = "own #{v}"
++  def has_value?(v) = "other"
++  def to_hash = {"k" => "hash"}
++  def to_h = {"k" => "h"}
++end
++class Site
++  def told(env = ENV) = puts(env.value?("one"), env.to_hash["k"].inspect)
++end
++site = Site.new
++p site.proxies, site.values, site.pairs, site.names, site.tests
++p Wishes.new.proxies({"ZZ_A" => "1"}).class
++site.told
++Wishes.new.told(Box.new).matches?(site)
+diff --git a/test/env_default_param_widened_late.rb.expected b/test/env_default_param_widened_late.rb.expected
+new file mode 100644
+index 0000000000..ef66dac56d
+--- /dev/null
++++ b/test/env_default_param_widened_late.rb.expected
+@@ -0,0 +1,10 @@
++["ZZ_PROXY"]
++true
++[["ZZ_PROXY", "one"], ["ZZ_PROXY", "one"], ["ZZ_PROXY", "one"], {"ZZ_PROXY" => "one"}]
++["ZZ_PROXY", "ZZ_PROXY", "one", "one"]
++[false, true, false, false]
++Predicate
++true
++nil
++own one
++"hash"
