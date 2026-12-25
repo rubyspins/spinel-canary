@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/fork-gates-1225-12]
+    branches: [ci/fork-gates-1225-13]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 7a39859297dda9f4e5227c2adedb05f0f101d59e
+  BASE: 2c1952f52e625dc3c4d326af20d17423d17b8864
 jobs:
   gate:
     runs-on: ubuntu-24.04
