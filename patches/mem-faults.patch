@@ -1,0 +1,58 @@
+diff --git a/src/analyze_ie.c b/src/analyze_ie.c
+index 3c11fd0d8d..75fd5501ab 100644
+--- a/src/analyze_ie.c
++++ b/src/analyze_ie.c
+@@ -2485,6 +2485,7 @@ static void ie_rself_mark_literals(Compiler *c) {
+      `class_eval do ... end` (its statements now a class body's own) the
+      body's ivar write became another self's reflective set */
+   unsigned char *live = ie_live_nodes(nt);
++  int nlive = nt->count;   /* (a rewrite below adds nodes, which live does not cover) */
+   /* Classify the inner calls before rewriting an enclosing literal. */
+   NT_FOREACH_KIND(nt, NK_CallNode, id) {
+     if (!live[id]) continue;
+@@ -2505,9 +2506,9 @@ static void ie_rself_mark_literals(Compiler *c) {
+     if (take) nt_node_set_int((NodeTable *)nt, blk, "ie_kept_block", 1);
+     else if (known < 0) nt_node_set_int((NodeTable *)nt, id, "ie_runs_block", 1);
+   }
+-  NT_FOREACH_KIND(nt, NK_LambdaNode, l) if (live[l]) ie_rself_literal(c, l);
++  NT_FOREACH_KIND(nt, NK_LambdaNode, l) if (l < nlive && live[l]) ie_rself_literal(c, l);
+   NT_FOREACH_KIND(nt, NK_CallNode, id) {
+-    if (!live[id]) continue;
++    if (id >= nlive || !live[id]) continue;
+     int blk = nt_ref(nt, id, "block");
+     if (blk >= 0 && nt_int(nt, blk, "ie_kept_block", 0)) ie_rself_literal(c, blk);
+   }
+diff --git a/src/analyze_pass.c b/src/analyze_pass.c
+index e0ffd142c8..f69332d494 100644
+--- a/src/analyze_pass.c
++++ b/src/analyze_pass.c
+@@ -1484,13 +1484,15 @@ static const NodeKind ivn_write_kinds[5] = {
+   NK_InstanceVariableOperatorWriteNode, NK_InstanceVariableTargetNode};
+ 
+ static void ivn_reset(IvnSet *v) {
++  /* (the set's own copies: inherit_members frees and replaces a class's ivar names) */
++  for (int i = 0; i < v->names.n; i++) free((char *)v->names.key[i]);
+   anh_free(&v->names); free(v->head); free(v->cls); free(v->next);
+   memset(v, 0, sizeof *v);
+ }
+ 
+ static void ivn_note(IvnSet *v, const char *nm, int cls) {
+   int k = anh_find(&v->names, nm);
+-  if (k < 0) { anh_add(&v->names, nm); k = anh_find(&v->names, nm); }
++  if (k < 0) { anh_add(&v->names, sp_xstrdup(nm)); k = anh_find(&v->names, nm); }
+   if (k >= v->hcap) {
+     int nc = v->hcap ? v->hcap * 2 : 64;
+     while (nc <= k) nc *= 2;
+diff --git a/src/analyze_util.c b/src/analyze_util.c
+index 7efa202557..3715124432 100644
+--- a/src/analyze_util.c
++++ b/src/analyze_util.c
+@@ -8119,7 +8119,7 @@ int method_user_override_recv(Compiler *c, int node) {
+      (bam_split_user_method) */
+   if (nt_int(nt, node, "user_method_call", 0)) return 1;
+   if (recv < 0) {
+-    int s = c->nscope ? c->nscope[node] : -1, cm = 0;
++    int s = c->nscope && node < c->node_cap ? c->nscope[node] : -1, cm = 0;
+     if (s <= 0 || s >= c->nscopes) return 0;
+     k = comp_scope_own_class(c, s, &cm);
+     if (cm || c->scopes[s].is_module_function) return 0;
