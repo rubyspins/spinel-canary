@@ -1,8 +1,8 @@
 diff --git a/src/analyze.h b/src/analyze.h
-index 28e21e2e6..f43d8c3f0 100644
+index 09f80fe7c6..f25fe6ccea 100644
 --- a/src/analyze.h
 +++ b/src/analyze.h
-@@ -1875,6 +1875,9 @@ int an_indexed_each_source(const NodeTable *nt, int recv);
+@@ -1961,6 +1961,9 @@ int an_indexed_each_source(const NodeTable *nt, int recv);
     File.expand_path("...", __dir__) (malloc'd), or NULL. */
  char *an_library_read_path(Compiler *c, int nid);
  void an_node_dir(const NodeTable *nt, int id, char *dir, size_t cap);
@@ -13,10 +13,10 @@ index 28e21e2e6..f43d8c3f0 100644
  /* Infer (and cache) the type of node `id`. Used during analysis; codegen
     reads the cached results via comp_ntype. */
 diff --git a/src/analyze_infer.c b/src/analyze_infer.c
-index faad6159c..b853d6ac2 100644
+index 3d13598eac..e2841040c3 100644
 --- a/src/analyze_infer.c
 +++ b/src/analyze_infer.c
-@@ -4487,7 +4487,7 @@ static TyKind an_reader_ret(Compiler *c, int k, int rdcls, const char *name) {
+@@ -4537,7 +4537,7 @@ static TyKind an_reader_ret(Compiler *c, int k, int rdcls, const char *name) {
    return r == TY_POLY && (is_len_alias(name) || sp_streq(name, "to_i")) ? TY_UNKNOWN : r;
  }
  
@@ -26,10 +26,10 @@ index faad6159c..b853d6ac2 100644
    /* The builtin-only re-derivation asks what this call would be if NO user
       class owned the name, so the union with a user return is the one thing it
 diff --git a/src/codegen_call_object.c b/src/codegen_call_object.c
-index 9ea97ea5d..4674a2ac0 100644
+index 63135c16bc..82f61c4399 100644
 --- a/src/codegen_call_object.c
 +++ b/src/codegen_call_object.c
-@@ -2672,7 +2672,10 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
+@@ -2777,7 +2777,10 @@ int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
              view_pop(c, fv);
              /* a face that answers another hash boxes
                 through a different entry point than emit_boxed_text picks */
@@ -43,7 +43,7 @@ index 9ea97ea5d..4674a2ac0 100644
                        !ty_is_unknown_or_void(natg));
 diff --git a/test/safe_nav_take_beside_user_methods.rb b/test/safe_nav_take_beside_user_methods.rb
 new file mode 100644
-index 000000000..3c92ac1a2
+index 0000000000..3c92ac1a2a
 --- /dev/null
 +++ b/test/safe_nav_take_beside_user_methods.rb
 @@ -0,0 +1,38 @@
@@ -87,7 +87,7 @@ index 000000000..3c92ac1a2
 +p vals.last&.take(1)
 diff --git a/test/safe_nav_take_beside_user_methods.rb.expected b/test/safe_nav_take_beside_user_methods.rb.expected
 new file mode 100644
-index 000000000..0de39f632
+index 0000000000..0de39f6323
 --- /dev/null
 +++ b/test/safe_nav_take_beside_user_methods.rb.expected
 @@ -0,0 +1,16 @@

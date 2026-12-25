@@ -4,7 +4,7 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1225-20]
+    branches: [ci/fork-gates-1225-21]
 permissions:
   contents: read
 env:
@@ -22,7 +22,9 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - safe-nav-own-method-answer@39ba474ec363b5afa392f77019e8b5642c62717e
+          - class-tests-or-set@7783a8c658624987a17529aa9d43abe7e44e7f15
+          - safe-nav-own-method-answer@7783a8c658624987a17529aa9d43abe7e44e7f15
+          - unmodified@7783a8c658624987a17529aa9d43abe7e44e7f15
         leg: [test-1, test-2, test-3, test-4, test-5, spec-1, spec-2, props, rest]
     env:
       FIXAT: ${{ matrix.fix }}
