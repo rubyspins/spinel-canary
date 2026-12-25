@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/fork-gates-1225-13]
+    branches: [ci/fork-gates-1225-14]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 2c1952f52e625dc3c4d326af20d17423d17b8864
+  BASE: f193acf5608dbe776843a09875d549b217d524bf
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -17,6 +17,9 @@ jobs:
       matrix:
         fix:
           - unmodified
+          - with-index-slot-setter
+          - each-with-index-answer
+          - time-at-time-with-part
     env:
       FIX: ${{ matrix.fix }}
     steps:

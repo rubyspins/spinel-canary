@@ -1,0 +1,226 @@
+From 1dfb797ead5a5fbe86933c3534afe9dfc6cb0162 Mon Sep 17 00:00:00 2001
+From: Ihor <play@shogi-dojo.com>
+Date: Fri, 25 Dec 2026 14:23:29 +0200
+Subject: [PATCH] Raise TypeError for a Time beside a part of a second in
+ Time.at
+
+Time.at(t, usec), with a unit or with in: too, took a Time for the seconds
+and added the part to it. CRuby takes a number there. ruby/spec's Time.at
+example "raises a TypeError" for a Time and a second argument passes now.
+---
+ lib/sp_poly_cold.c                      |  9 +++++++-
+ lib/spinel_rt.h                         |  3 +++
+ src/codegen_call_arms.h                 |  3 ++-
+ src/codegen_call_ctor.c                 | 23 ++++++++++++++++++--
+ src/codegen_call_module.c               | 10 ++++++---
+ test/time_at_time_with_part.rb          | 28 +++++++++++++++++++++++++
+ test/time_at_time_with_part.rb.expected | 24 +++++++++++++++++++++
+ 7 files changed, 93 insertions(+), 7 deletions(-)
+ create mode 100644 test/time_at_time_with_part.rb
+ create mode 100644 test/time_at_time_with_part.rb.expected
+
+diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
+index 3d1f99ea5f..f5ccc707a9 100644
+--- a/lib/sp_poly_cold.c
++++ b/lib/sp_poly_cold.c
+@@ -12442,6 +12442,13 @@ sp_Time sp_timev_at_sec(sp_RbVal sec) {
+   sp_Time t = {0};
+   return t;
+ }
++/* ...the seconds beside a part of a second, which CRuby adds to a number:
++   a Time is its TypeError there */
++sp_Time sp_timev_at_num(sp_RbVal sec) {
++  if (sec.tag == SP_TAG_OBJ && sec.cls_id == SP_BUILTIN_TIME)
++    sp_raise_cls("TypeError", "can't convert Time into an exact number");
++  return sp_timev_at_sec(sec);
++}
+ 
+ /* t + sub / per seconds (per: the units in a second), sub a Rational or a
+    Float: exact for a Rational whose terms fit, and for a Float through the
+@@ -12507,7 +12514,7 @@ sp_Time sp_timev_at_args(sp_RbVal args) { args = sp_arr_res(args);
+   if (n < 1 || n > 3)
+     sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %lld, expected 1..3)", (long long)n));
+   sp_RbVal sec = args.tag == SP_TAG_OBJ && sp_poly_is_array_kind(args.cls_id) ? sp_poly_arr_get(args, 0) : args;
+-  sp_Time t = sp_timev_at_sec(sec);
++  sp_Time t = n > 1 ? sp_timev_at_num(sec) : sp_timev_at_sec(sec);
+   if (n == 1) return t;
+   long mult = 1000;
+   if (n == 3) {
+diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
+index 922e4616ef..dafb57d4ca 100644
+--- a/lib/spinel_rt.h
++++ b/lib/spinel_rt.h
+@@ -11301,6 +11301,9 @@ sp_Time sp_timev_at_sec(sp_RbVal sec);
+ sp_RbVal sp_time_num_v(sp_RbVal v);   /* sp_poly_cold.c: an object as the number of seconds a Time takes */
+ sp_Time sp_timev_shift_obj(sp_Time t, sp_RbVal offset, int neg);
+ static SP_O0_INLINE SP_UNUSED sp_Time *sp_time_at_poly(sp_RbVal sec) { return sp_time_ref(sp_timev_at_sec(sec)); }
++/* ...beside a part of a second, where a Time is no number of seconds */
++sp_Time sp_timev_at_num(sp_RbVal sec);
++static SP_O0_INLINE SP_UNUSED sp_Time *sp_time_at_num(sp_RbVal sec) { return sp_time_ref(sp_timev_at_num(sec)); }
+ static sp_Time *sp_time_at_args(sp_RbVal args) SP_UNUSED;
+ static SP_O0_INLINE sp_Time *sp_time_at_args(sp_RbVal args) { return sp_time_ref(sp_timev_at_args(args)); }
+ /* Time.at(*args, **kw) with its keywords boxed (sp_poly_cold.c) */
+diff --git a/src/codegen_call_arms.h b/src/codegen_call_arms.h
+index 073e0548be..d041709001 100644
+--- a/src/codegen_call_arms.h
++++ b/src/codegen_call_arms.h
+@@ -492,7 +492,8 @@ void emit_time_in_zone(Compiler *c, int ts, int zone, Buf *b);
+ int time_num_object(Compiler *c, int node);
+ int time_num_boxed(Compiler *c, int node);
+ void emit_time_num_boxed(Compiler *c, int node, Buf *b);
+-void emit_time_at_sec(Compiler *c, int node, Buf *b);
++void emit_time_at_sec(Compiler *c, int node, int sub, Buf *b);
++int emit_time_at_time_sub(Compiler *c, const int *argv, int unit, int in, Buf *b);
+ void emit_utime_arg_ns(Compiler *c, int node, const char *sv, const char *nv, Buf *b);
+ int emit_clock_id(Compiler *c, int node, int res, Buf *b);
+ void emit_math_arg(Compiler *c, int node, Buf *out);
+diff --git a/src/codegen_call_ctor.c b/src/codegen_call_ctor.c
+index 5e7c98e6dd..e86a2c6179 100644
+--- a/src/codegen_call_ctor.c
++++ b/src/codegen_call_ctor.c
+@@ -300,9 +300,28 @@ void emit_time_num_boxed(Compiler *c, int node, Buf *b) {
+   emit_boxed(c, node, b);
+   if (c->uses_time_conv) buf_puts(b, ")");
+ }
+-/* Time.at's seconds beside another argument, as a Time */
+-void emit_time_at_sec(Compiler *c, int node, Buf *b) {
++/* Time.at(t, sub), t a Time: CRuby adds the part of a second to a number, and
++   a Time is its TypeError there, once the arguments ran (`unit` and `in`: the
++   third one's node and the in: value's, or -1; a unit no name of CRuby's is
++   the ArgumentError first). 0: the seconds are no Time. */
++int emit_time_at_time_sub(Compiler *c, const int *argv, int unit, int in, Buf *b) {
++  if (repr_as_ty(c, argv[0]) != TY_TIME) return 0;
++  buf_puts(b, "({ (void)("); emit_expr_for_effect(c, argv[0], b);
++  buf_puts(b, "); (void)("); emit_expr_for_effect(c, argv[1], b);
++  buf_puts(b, "); ");
++  if (unit >= 0) { buf_puts(b, "(void)sp_time_unit_nsec("); emit_boxed(c, unit, b); buf_puts(b, "); "); }
++  if (in >= 0) { buf_puts(b, "(void)("); emit_expr_for_effect(c, in, b); buf_puts(b, "); "); }
++  buf_puts(b, "sp_raise_cls(\"TypeError\", \"can't convert Time into an exact number\"); (sp_Time *)NULL; })");
++  return 1;
++}
++/* Time.at's seconds beside another argument, as a Time; `sub`: a part of a
++   second is given with them, and a boxed Time is no number then either */
++void emit_time_at_sec(Compiler *c, int node, int sub, Buf *b) {
+   TyKind st = repr_as_ty(c, node);
++  if (sub && time_num_boxed(c, node)) {
++    buf_puts(b, "sp_time_at_num("); emit_time_num_boxed(c, node, b); buf_puts(b, ")");
++    return;
++  }
+   if (st == TY_TIME) { emit_expr(c, node, b); return; }
+   if (st == TY_FLOAT) { buf_puts(b, "sp_time_at_float("); emit_expr(c, node, b); }
+   else if (time_num_boxed(c, node) || st == TY_RATIONAL || st == TY_UNKNOWN) { buf_puts(b, "sp_time_at_poly("); emit_time_num_boxed(c, node, b); }
+diff --git a/src/codegen_call_module.c b/src/codegen_call_module.c
+index bb01899c04..442b627455 100644
+--- a/src/codegen_call_module.c
++++ b/src/codegen_call_module.c
+@@ -1408,9 +1408,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+         if (argc >= 2 && nt_argv_kwh(nt, argv, argc) >= 0 &&
+             struct_kwarg_value(c, argv[argc - 1], "in") >= 0) {
+           int inv = struct_kwarg_value(c, argv[argc - 1], "in");
++          if (argc >= 3 && emit_time_at_time_sub(c, argv, -1, inv, b)) return 1;
+           int ts = ++g_tmp;
+           buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
+-          emit_time_at_sec(c, argv[0], b);
++          emit_time_at_sec(c, argv[0], argc >= 3, b);
+           buf_puts(b, ";");
+           /* a second positional argument is microseconds */
+           if (argc >= 3 && time_num_boxed(c, argv[1])) {
+@@ -1443,9 +1444,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+             return 1;
+           }
+           if (mult > 0) {
++            if (emit_time_at_time_sub(c, argv, -1, -1, b)) return 1;
+             int ts = ++g_tmp;
+             buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
+-            emit_time_at_sec(c, argv[0], b);
++            emit_time_at_sec(c, argv[0], 1, b);
+             TyKind ut = repr_as_ty(c, argv[1]);
+             if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
+               /* a Float, Rational or boxed count of the unit, exactly (sp_timev_add_sub_unit) */
+@@ -1468,6 +1470,7 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+         if (argc == 3 && nt_kind(nt, argv[2]) != NK_SymbolNode &&
+             !nt_is_hash_kind(nt_kind(nt, argv[2])) && nt_argv_kwh(nt, argv, argc) < 0 &&
+             !nt_argv_has_splat(nt, argv, argc)) {
++          if (emit_time_at_time_sub(c, argv, argv[2], -1, b)) return 1;
+           Repr sr = repr_of(c, argv[0]), ur = repr_of(c, argv[1]);
+           int ts = ++g_tmp, tn = ++g_tmp, tm = ++g_tmp;
+           int num_f = ur.as_ty == TY_FLOAT || ur.as_ty == TY_RATIONAL || ur.kind == RK_BOXED || ur.as_ty == TY_UNKNOWN;
+@@ -1489,9 +1492,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
+         /* Time.at(sec, usec): the second positional argument is microseconds
+            (no unit keyword). tv_nsec = usec * 1000. (#2646) */
+         if (argc == 2 && !(nt_is_hash_kind(nt_kind(nt, argv[1])))) {
++          if (emit_time_at_time_sub(c, argv, -1, -1, b)) return 1;
+           int ts = ++g_tmp;
+           buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
+-          emit_time_at_sec(c, argv[0], b);
++          emit_time_at_sec(c, argv[0], 1, b);
+           TyKind ut = repr_as_ty(c, argv[1]);
+           if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
+             buf_printf(b, "; _t%d = sp_time_add_sub_unit(_t%d, ", ts, ts);
+diff --git a/test/time_at_time_with_part.rb b/test/time_at_time_with_part.rb
+new file mode 100644
+index 0000000000..35e4b1d0f1
+--- /dev/null
++++ b/test/time_at_time_with_part.rb
+@@ -0,0 +1,28 @@
++# Time.at beside a part of a second takes a number of seconds: a Time there is
++# CRuby's TypeError, where a Time alone, or with in: alone, is copied.
++def try
++  p yield
++rescue TypeError, ArgumentError => e
++  puts "#{e.class}: #{e.message}"
++end
++
++def pick(n) = [Time.at(5), 5, nil, "x", 1.5][n]
++
++t = Time.at(5)
++unit = [:millisecond, 0][0]
++try { Time.at(t).to_f }
++try { Time.at(t, in: "+09:00").to_f }
++try { Time.at(t, 500_000) }
++try { Time.at(t, 500, :millisecond) }
++try { Time.at(t, 500, unit) }
++try { Time.at(t, 1, in: "+09:00") }
++try { Time.at(t, 1, [:fortnight, 0][0]) }
++try { Time.at(*[t, 500_000]) }
++try { Time.at(5, 500_000).to_f }
++try { Time.at(5, 500, :millisecond).to_f }
++try { Time.at(5, 500_000, in: "+09:00").to_f }
++5.times { |n| try { Time.at(pick(n), 500_000).to_f } }
++5.times { |n| try { Time.at(pick(n)).to_f } }
++
++# the second argument runs before the first is refused
++try { Time.at((puts "a"; t), (puts "b"; 2)) }
+diff --git a/test/time_at_time_with_part.rb.expected b/test/time_at_time_with_part.rb.expected
+new file mode 100644
+index 0000000000..cdf67079df
+--- /dev/null
++++ b/test/time_at_time_with_part.rb.expected
+@@ -0,0 +1,24 @@
++5.0
++5.0
++TypeError: can't convert Time into an exact number
++TypeError: can't convert Time into an exact number
++TypeError: can't convert Time into an exact number
++TypeError: can't convert Time into an exact number
++ArgumentError: unexpected unit: fortnight
++TypeError: can't convert Time into an exact number
++5.5
++5.5
++5.5
++TypeError: can't convert Time into an exact number
++5.5
++TypeError: can't convert NilClass into an exact number
++TypeError: can't convert String into an exact number
++2.0
++5.0
++5.0
++TypeError: can't convert NilClass into an exact number
++TypeError: can't convert String into an exact number
++1.5
++a
++b
++TypeError: can't convert Time into an exact number
+-- 
+2.50.1 (Apple Git-155)
+
