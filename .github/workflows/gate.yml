@@ -1,12 +1,12 @@
 name: Upstream gates
 on:
   push:
-    branches: [ci/upstream-gates-1225-6]
+    branches: [ci/fork-gates-1225-12]
 permissions:
   contents: read
 env:
   CC: clang
-  BASE: 448f359aa77c46e57cd33c7255f0c3a60753d600
+  BASE: 4e980b667a3ab04af47683ec6cbcfbacd144f047
 jobs:
   gate:
     runs-on: ubuntu-24.04
@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         fix:
-          - spawn-number-options
+          - unmodified
     env:
       FIX: ${{ matrix.fix }}
     steps:
@@ -24,7 +24,7 @@ jobs:
         with: {persist-credentials: false}
       - uses: actions/checkout@v6
         with:
-          repository: matz/spinel
+          repository: rubyspins/spinel
           ref: ${{ env.BASE }}
           path: spinel
           fetch-depth: 2
