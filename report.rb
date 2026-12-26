@@ -56,8 +56,8 @@ module Canary
     unless bad.empty?
       text << "\n| Project | Check | System | Result | First error |\n| --- | --- | --- | --- | --- |\n"
       bad.each do |(os, repo, cmd), (status, error)|
-        line = clean(error).lines.map(&:strip).reject(&:empty?).first.to_s.gsub("|", "\\|")
-        text << "| #{repo} | #{cmd.gsub("|", "\\|")} | #{os} | #{status} | #{line} |\n"
+        line = clean(error).lines.map(&:strip).reject(&:empty?).first.to_s.gsub("|", "&#124;")
+        text << "| #{repo} | #{cmd.gsub("|", "&#124;")} | #{os} | #{status} | #{line} |\n"
       end
     end
     [text, green]

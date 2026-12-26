@@ -146,7 +146,7 @@ class ReportTest < Minitest::Test
     failed = rows.merge([Canary::OS.first,"spin-jobs","a | b"]=>["failure","oops password=hello","a"*40])
     text, green = Canary.summary(SNAPSHOT, failed)
     refute green
-    assert_includes text, "| spin-jobs | a \\| b | ubuntu-24.04 | failure | oops [redacted] |"
+    assert_includes text, "| spin-jobs | a &#124; b | ubuntu-24.04 | failure | oops [redacted] |"
   end
 
   def test_an_app_does_not_decide
