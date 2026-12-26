@@ -4,7 +4,7 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1226-6]
+    branches: [ci/fork-gates-1226-7]
 permissions:
   contents: read
 env:

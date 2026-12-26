@@ -1,68 +1,80 @@
 diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
-index 25073984f..c0b259c91 100644
+index 25073984f..77c4517fb 100644
 --- a/lib/sp_poly_cold.c
 +++ b/lib/sp_poly_cold.c
-@@ -1944,7 +1944,8 @@ sp_RbVal sp_poly_slice(sp_RbVal a, sp_int start, sp_int len)
+@@ -1944,7 +1944,12 @@ sp_RbVal sp_poly_slice(sp_RbVal a, sp_int start, sp_int len)
      /* a slice of a pointer array is a fresh general Array of the same rows or
         objects, by reference (#4486) */
      case SP_BUILTIN_PTR_ARRAY:  return sp_box_poly_array(sp_PolyArray_slice(sp_PtrArray_to_poly((sp_PtrArray*)a.v.p), start, len));
 -    default: return sp_box_nil();
 +    /* (a program object with a [] of its own is dispatched before this) */
-+    default: if (!sp_poly_is_array_kind(a.cls_id)) sp_raise_poly_nomethod("[]", a); return sp_box_nil();
++    default:
++      if (sp_poly_is_array_kind(a.cls_id)) return sp_box_nil();
++      if (a.cls_id == SP_BUILTIN_OPENSTRUCT) sp_raise_arity(2, 1, 1, NULL);
++      sp_raise_nomethod(sp_nomethod_msg_args("[]", a, 2, (sp_RbVal[]){sp_box_int(start), sp_box_int(len)}));
++      return sp_box_nil();
    }
  }
  
-@@ -8462,6 +8463,23 @@ SP_NORETURN SP_COLD void sp_raise_no_str_conversion(sp_RbVal v) {
+@@ -8462,6 +8467,26 @@ SP_NORETURN SP_COLD void sp_raise_no_str_conversion(sp_RbVal v) {
    sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String", sp_poly_class_name(v)));
  }
  
++/* a kind the call's own count checks do not know, whose `[]` takes one key and `[]=` one key and the value */
++static int sp_poly_one_key_kind(sp_RbVal v) {
++  return v.tag == SP_TAG_OBJ && (v.cls_id == SP_BUILTIN_THREAD || v.cls_id == SP_BUILTIN_OPENSTRUCT || sp_poly_struct_size(v) >= 0);
++}
 +/* `v[]` where v is no kind the call's own count checks know (a builtin with a range for `[]`) and no Proc: a Struct
 +   and a Thread take one key, any other value has no `[]`. */
 +SP_COLD void sp_poly_aref_none(sp_RbVal v) {
 +  SP_GC_ROOT_RBVAL(v);
-+  if (v.tag == SP_TAG_OBJ && (v.cls_id == SP_BUILTIN_THREAD || sp_poly_struct_size(v) >= 0)) sp_raise_arity(0, 1, 1, NULL);
++  if (sp_poly_one_key_kind(v)) sp_raise_arity(0, 1, 1, NULL);
 +  sp_raise_nomethod(sp_nomethod_msg("[]", v));
 +}
 +/* `v[a, b] = x` where v is no String nor Array: a Hash's, a Struct's and a Thread's `[]=` take one key and the
 +   value, and any other value has none. The store left all of them as they were and said nothing. */
-+SP_COLD static void sp_poly_splice_chk(sp_RbVal v) {
++SP_COLD static void sp_poly_splice_chk(sp_RbVal v, sp_RbVal key, sp_RbVal n, sp_RbVal src) {
 +  if (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id)) return;
 +  if (sp_poly_root_defines("[]=")) return;
 +  SP_GC_ROOT_RBVAL(v);
-+  if (v.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(v.cls_id) || v.cls_id == SP_BUILTIN_THREAD || sp_poly_struct_size(v) >= 0))
-+    sp_raise_arity(3, 2, 2, NULL);
-+  sp_raise_nomethod(sp_nomethod_msg("[]=", v));
++  if (sp_poly_one_key_kind(v) || (v.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(v.cls_id))) sp_raise_arity(3, 2, 2, NULL);
++  sp_raise_nomethod(sp_nomethod_msg_args("[]=", v, 3, (sp_RbVal[]){key, n, src}));
 +}
  /* recv[key, n] = src with a key whose class is known only at run time: a
     String picks the form by the key's class (sp_str_aset_box_key3, a
     Regexp's group among them); anything else takes a start and a length */
-@@ -8471,6 +8489,7 @@ sp_RbVal sp_poly_splice_key(sp_RbVal recv, sp_RbVal key, sp_RbVal n, sp_RbVal sr
+@@ -8471,6 +8496,7 @@ sp_RbVal sp_poly_splice_key(sp_RbVal recv, sp_RbVal key, sp_RbVal n, sp_RbVal sr
      (void)sp_str_aset_box_key3((sp_String *)recv.v.p, key, n, src);
      return recv;
    }
-+  sp_poly_splice_chk(recv);
++  sp_poly_splice_chk(recv, key, n, src);
    /* a frozen Array raises before the start and length convert */
    if (recv.tag == SP_TAG_OBJ && recv.v.p && sp_poly_is_array_kind(recv.cls_id) && sp_poly_frozen(recv))
      sp_raise_frozen_array_v(recv);
-@@ -8487,6 +8506,7 @@ sp_RbVal sp_poly_splice(sp_RbVal recv, sp_int start, sp_int len, sp_RbVal src) {
+@@ -8487,6 +8513,7 @@ sp_RbVal sp_poly_splice(sp_RbVal recv, sp_int start, sp_int len, sp_RbVal src) {
      sp_String_splice_chars(s, start, len, rep, single_byte, 0);
      return recv;
    }
-+  sp_poly_splice_chk(recv);
++  sp_poly_splice_chk(recv, sp_box_int(start), sp_box_int(len), src);
    if (recv.tag != SP_TAG_OBJ) return recv;
    sp_int alen = sp_poly_arr_len(recv);
    sp_int s = start < 0 ? start + alen : start;
-@@ -11995,6 +12015,8 @@ sp_RbVal sp_poly_splice_range(sp_RbVal recv, sp_Range r, sp_RbVal src) {
-      object with []=) takes the Range as its key, stored in place */
-   if (!(recv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(recv.cls_id))) {
-     SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(src);
-+    /* (a Data has members but no []=) */
-+    if (recv.tag == SP_TAG_OBJ && recv.cls_id >= 0 && sp_obj_is_data_fn && sp_obj_is_data_fn(recv.cls_id)) sp_raise_poly_nomethod("[]=", recv);
-     (void)sp_poly_set_poly(recv, sp_box_range(r), src);
-     return recv;
+@@ -20854,8 +20881,11 @@ sp_RbVal sp_poly_arr_set(sp_RbVal v, sp_int idx, sp_RbVal val) {
+        a user object's own []=, or the NoMethodError of one with none */
+     default:
+       if (sp_poly_is_hash_kind(v.cls_id)) sp_poly_set_poly(v, sp_box_int(idx), val);
+-      else if (sp_poly_is_user_obj(v) && sp_user_aset_hook) { sp_bool h = FALSE; sp_user_aset_hook(v, sp_box_int(idx), val, &h); }
+-      else sp_poly_aset_none_chk(v);
++      else {
++        sp_bool h = FALSE;
++        if (sp_poly_is_user_obj(v) && sp_user_aset_hook) sp_user_aset_hook(v, sp_box_int(idx), val, &h);
++        if (!h) sp_poly_aset_none_chk(v);
++      }
+       break;
    }
+   return val;
 diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
-index a5a54e48f..3a9ccb3a9 100644
+index a5a54e48f..1fc672d49 100644
 --- a/lib/spinel_rt.h
 +++ b/lib/spinel_rt.h
 @@ -8500,6 +8500,7 @@ sp_int sp_poly_arr_misfit(sp_RbVal orig, const sp_PolyArray *work);
@@ -73,6 +85,47 @@ index a5a54e48f..3a9ccb3a9 100644
  /* Resolve a String store's range before the replacement can change its length. */
  void sp_str_aset_range_span(sp_Range original, sp_int len, sp_int *first, sp_int *count);
  /* `arr[range] = src` on a poly receiver: resolve beginless (-> 0) and
+@@ -10949,8 +10950,9 @@ sp_RbVal sp_poly_set_poly(sp_RbVal v, sp_RbVal key, sp_RbVal val);   /* fwd: has
+ /* The end of a boxed `[]=` that no container arm stored: a builtin with no
+    []= of its own (a Range, a Time, a Proc) is CRuby's NoMethodError, where
+    the store was dropped. A program object answers through sp_user_aset_hook
+-   at the call. */
++   at the call; a Data it left unanswered has members but no []= to set them. */
+ static SP_INLINE void sp_poly_aset_none_chk(sp_RbVal v) {
++  if (sp_poly_is_user_obj(v) && sp_obj_is_data_fn && sp_obj_is_data_fn(v.cls_id)) sp_raise_poly_nomethod("[]=", v);
+   if (v.tag == SP_TAG_OBJ && v.cls_id < 0 && !sp_rbval_is_string(v) &&
+       !sp_poly_is_array_kind(v.cls_id) && !sp_poly_is_hash_kind(v.cls_id) &&
+       v.cls_id != SP_BUILTIN_OPENSTRUCT && v.cls_id != SP_BUILTIN_ENV && v.cls_id != SP_BUILTIN_RANGE_SUB)
+@@ -10995,6 +10997,7 @@ static SP_O0_INLINE sp_RbVal sp_poly_set_str(sp_RbVal v, const char *key, sp_RbV
+     sp_bool h = FALSE;
+     SP_GC_ROOT_RBVAL(v); SP_GC_ROOT_RBVAL(val);
+     sp_user_aset_hook(v, sp_box_str_new(key), val, &h);
++    if (h) return val;
+   }
+   sp_poly_aset_none_chk(v);
+   return val;
+@@ -11043,7 +11046,7 @@ static SP_O0_INLINE sp_RbVal sp_poly_set_sym(sp_RbVal v, sp_sym key, sp_RbVal va
+     case SP_BUILTIN_OPENSTRUCT:     sp_OpenStruct_set((sp_OpenStruct*)v.v.p, key, val); break;
+     /* a user object's own []=, or the NoMethodError of one with none */
+     default:
+-      if (sp_poly_is_user_obj(v) && sp_user_aset_hook) { sp_bool h = FALSE; sp_user_aset_hook(v, sp_box_sym(key), val, &h); }
++      if (sp_poly_is_user_obj(v) && sp_user_aset_hook) { sp_bool h = FALSE; sp_user_aset_hook(v, sp_box_sym(key), val, &h); if (h) break; }
+       sp_poly_aset_none_chk(v);
+       break;
+   }
+diff --git a/src/analyze_infer_recv.c b/src/analyze_infer_recv.c
+index 1ab921ee5..5d6c9ca9f 100644
+--- a/src/analyze_infer_recv.c
++++ b/src/analyze_infer_recv.c
+@@ -2049,7 +2049,7 @@ int ostruct_member_read(Compiler *c, int id, TyKind rt) {
+   if (recv < 0 || argc != 0 || nt_ref(nt, id, "block") >= 0 || !name || !name[0]) return 0;
+   if (ostruct_keeps_method(name)) return 0;
+   char last = name[strlen(name) - 1];
+-  if (last == '!' || last == '=') return 0;
++  if (last == '!' || last == '=' || last == ']') return 0;   /* (`os[]` is a call of its [] with no key) */
+   /* (nor a lazy chain: its `force` is fused into an Array, where the member's read typed the call boxed) */
+   if (recv_is_lazy_chain(c, recv)) return 0;
+   return cls_fact_may_ostruct(c, recv);
 diff --git a/src/codegen.c b/src/codegen.c
 index d068903d2..01e03df32 100644
 --- a/src/codegen.c
@@ -104,6 +157,66 @@ index a8dbcfbc9..8f307f4f5 100644
        }
        /* the poly callable may be a Proc or a bound Method (different ABIs).
           Under promote the bound method is poly-signatured, so call it through
+diff --git a/test/boxed_data_index_store.rb b/test/boxed_data_index_store.rb
+new file mode 100644
+index 000000000..e27c33cea
+--- /dev/null
++++ b/test/boxed_data_index_store.rb
+@@ -0,0 +1,18 @@
++# A Data has no []=: a store of any key into a boxed one is a NoMethodError,
++# unless its class defines the method.
++D = Data.define(:q) do
++  def []=(k, v)
++    puts "own #{k.inspect} #{v}"
++  end
++end
++E1 = Data.define(:z)
++class Pl; end
++def t; yield; rescue NoMethodError => e; p e.message; end
++i = 0
++L = [D.new(q: 1), E1.new(z: 1), Pl.new, nil]
++L.each { |x| t { x[0..1] = "z"; p 0 } }
++L.each { |x| t { x[0] = "z"; p 1 } }
++L.each { |x| t { x[:q] = "z"; p 2 } }
++L.each { |x| t { x["q"] = "z"; p 3 } }
++L.each { |x| t { x[L.size + i] = "z"; p 4 } }
++L.each { |x| t { x[[1, :a][i]] = "z"; p 5 } }
+diff --git a/test/boxed_data_index_store.rb.expected b/test/boxed_data_index_store.rb.expected
+new file mode 100644
+index 000000000..81d1cbfba
+--- /dev/null
++++ b/test/boxed_data_index_store.rb.expected
+@@ -0,0 +1,30 @@
++own 0..1 z
++0
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
++own 0 z
++1
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
++own :q z
++2
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
++own "q" z
++3
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
++own 4 z
++4
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
++own 1 z
++5
++"undefined method '[]=' for an instance of E1"
++"undefined method '[]=' for an instance of Pl"
++"undefined method '[]=' for nil"
 diff --git a/test/boxed_index_argument_counts.rb b/test/boxed_index_argument_counts.rb
 new file mode 100644
 index 000000000..b32ca56f6
@@ -347,6 +460,105 @@ index 000000000..4a6b26fb3
 +NoMethodError: undefined method '[]=' for an instance of Time
 +ArgumentError: wrong number of arguments (given 3, expected 2)
 +stored
+diff --git a/test/boxed_index_miss_args.rb b/test/boxed_index_miss_args.rb
+new file mode 100644
+index 000000000..86bc83ac2
+--- /dev/null
++++ b/test/boxed_index_miss_args.rb
+@@ -0,0 +1,10 @@
++# NoMethodError#args of an index call a boxed value has no method for.
++class P; end
++def t; yield; rescue NoMethodError => e; p e.name, e.args, e.receiver.class; end
++L = [P.new, 5, 1.5, nil, 1..2]
++i = 0
++a = "a" + i.to_s
++[P.new].each { |x| t { p x[0, 1] } }
++L.each { |x| t { x[0, 1] = "z" } }
++L.each { |x| t { x[i, a.size] = a + "z" } }
++L.each { |x| t { x["k", nil] = [a, 1] } }
+diff --git a/test/boxed_index_miss_args.rb.expected b/test/boxed_index_miss_args.rb.expected
+new file mode 100644
+index 000000000..e1a2ecfef
+--- /dev/null
++++ b/test/boxed_index_miss_args.rb.expected
+@@ -0,0 +1,48 @@
++:[]
++[0, 1]
++P
++:[]=
++[0, 1, "z"]
++P
++:[]=
++[0, 1, "z"]
++Integer
++:[]=
++[0, 1, "z"]
++Float
++:[]=
++[0, 1, "z"]
++NilClass
++:[]=
++[0, 1, "z"]
++Range
++:[]=
++[0, 2, "a0z"]
++P
++:[]=
++[0, 2, "a0z"]
++Integer
++:[]=
++[0, 2, "a0z"]
++Float
++:[]=
++[0, 2, "a0z"]
++NilClass
++:[]=
++[0, 2, "a0z"]
++Range
++:[]=
++["k", nil, ["a0", 1]]
++P
++:[]=
++["k", nil, ["a0", 1]]
++Integer
++:[]=
++["k", nil, ["a0", 1]]
++Float
++:[]=
++["k", nil, ["a0", 1]]
++NilClass
++:[]=
++["k", nil, ["a0", 1]]
++Range
+diff --git a/test/boxed_ostruct_index_counts.rb b/test/boxed_ostruct_index_counts.rb
+new file mode 100644
+index 000000000..8541e0343
+--- /dev/null
++++ b/test/boxed_ostruct_index_counts.rb
+@@ -0,0 +1,9 @@
++# A boxed OpenStruct takes one key: any other count is an ArgumentError.
++require "ostruct"
++def t; yield; rescue StandardError => e; puts "#{e.class}: #{e.message}"; end
++L = [OpenStruct.new(a: 1), nil]
++i = 0
++L.each { |x| t { p x[] } }
++L.each { |x| t { p x[0, 1] } }
++L.each { |x| t { x[0, 1] = "z"; puts "stored" } }
++L.each { |x| t { x[i, "a".size] = "z"; puts "stored" } }
+diff --git a/test/boxed_ostruct_index_counts.rb.expected b/test/boxed_ostruct_index_counts.rb.expected
+new file mode 100644
+index 000000000..0a2628c5c
+--- /dev/null
++++ b/test/boxed_ostruct_index_counts.rb.expected
+@@ -0,0 +1,8 @@
++ArgumentError: wrong number of arguments (given 0, expected 1)
++NoMethodError: undefined method '[]' for nil
++ArgumentError: wrong number of arguments (given 2, expected 1)
++NoMethodError: undefined method '[]' for nil
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for nil
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for nil
 diff --git a/test/boxed_struct_index_no_argument.rb b/test/boxed_struct_index_no_argument.rb
 new file mode 100644
 index 000000000..2e2c7bd67
