@@ -87,6 +87,14 @@ end
 
 require_relative "build"
 class BuildTest < Minitest::Test
+  def test_sources
+    fork, upstream = "a"*40, "b"*40
+    assert_equal [["rubyspins/spinel", fork]], Canary.sources({"fork"=>fork}, "candidate")
+    both = {"fork"=>fork, "upstream"=>upstream}
+    assert_equal [["rubyspins/spinel", fork], ["matz/spinel", upstream]], Canary.sources(both, "candidate")
+    assert_equal [["rubyspins/spinel", fork]], Canary.sources(both, "baseline")
+  end
+
   def test_reject_bad_input
     assert_raises(RuntimeError) { Canary.prepare({"fork"=>"-x"}, "baseline") }
     assert_raises(RuntimeError) { Canary.verify(".", "0"*40) }
