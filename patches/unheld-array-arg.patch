@@ -1,8 +1,8 @@
 diff --git a/src/analyze.c b/src/analyze.c
-index 39c5197423..ce33bc8edd 100644
+index 13cc3092d5..cb251cfb76 100644
 --- a/src/analyze.c
 +++ b/src/analyze.c
-@@ -27569,8 +27569,10 @@ static const char *ur_super_name(Compiler *c, const int *par, const int *body_sc
+@@ -27644,8 +27644,10 @@ static const char *ur_super_name(Compiler *c, const int *par, const int *body_sc
     builtin is handed it, so only code that names the method runs it, whose
     reads an_unread_returns sees. (That walk misses the class an exception's
     `receiver` answers, so a name a builtin does call back,
@@ -15,7 +15,7 @@ index 39c5197423..ce33bc8edd 100644
    const NodeTable *nt = c->nt;
    if (!s->name || s->def_node < 0 || nt_kind(nt, s->def_node) != NK_DefNode) return 0;
    char how = 0; int a = 0, k = 0; unsigned pass = 0;
-@@ -27579,7 +27581,7 @@ static int ur_voidable(Compiler *c, const Scope *s) {
+@@ -27654,7 +27656,7 @@ static int ur_voidable(Compiler *c, const Scope *s) {
      return 0;
    const ClassInfo *ci = s->class_id >= 0 && s->class_id < c->nclasses ? &c->classes[s->class_id] : NULL;
    if (core_method_name_any(s->name) &&
@@ -24,7 +24,7 @@ index 39c5197423..ce33bc8edd 100644
      return 0;
    if (ci && ((ci->name && builtin_class_id(ci->name) != 0) || class_builtin_parent(c, s->class_id) != -116 ||
               (!s->is_cmethod && comp_class_is_module(c, ci))))
-@@ -27755,7 +27757,9 @@ static void ur_follow(UrReads *r, int s) {
+@@ -27830,7 +27832,9 @@ static void ur_follow(UrReads *r, int s) {
     name such as to_s or each, an operator, a setter, a callback of a
     builtin, ur_read_implied). A program that names methods by computed
     names or loads a C extension reads every method. A method this cannot
@@ -35,7 +35,7 @@ index 39c5197423..ce33bc8edd 100644
  static void an_unread_returns(Compiler *c) {
    const NodeTable *nt = c->nt;
    /* (ur_read_implied reads the implied calls of the reach compute_reachable
-@@ -27837,20 +27841,25 @@ static void an_unread_returns(Compiler *c) {
+@@ -27912,20 +27916,25 @@ static void an_unread_returns(Compiler *c) {
      for (int ki = 0; ki < 3; ki++) NT_FOREACH_KIND(nt, cwk[ki], id) ur_read_name(&r, nt_str(nt, id, "name")); }
    for (int i = 0; i < nrc; i++)
      ur_read_call(&r, rc[i], nt_kind(nt, rc[i]) == NK_CallNode ? nt_str(nt, rc[i], "name") : ur_super_name(c, par, body_scope, rc[i]));
@@ -75,86 +75,8 @@ index 39c5197423..ce33bc8edd 100644
    anh_free(&r.names);
    free(named); free(r.m_read); free(r.todo); free(tl); free(rc); free(body_scope);
    free(byc); free(byd); free(opn); free(open); free(r.rel); free(r.rlist);
-diff --git a/src/analyze_rbs.c b/src/analyze_rbs.c
-index 67a95f5191..d314f757df 100644
---- a/src/analyze_rbs.c
-+++ b/src/analyze_rbs.c
-@@ -13,6 +13,11 @@
- #include "value_origin.h"
- #include "value_pos.h"
- 
-+/* A signature's token that seeds no type: "-", and "-void" for a return
-+   declared `void` (rbs_map.c), which says that nobody is to use the value,
-+   not what it is (Scope.ret_rbs_void). */
-+static int seed_pins_nothing(const char *tok) { return tok && (sp_streq(tok, "-") || sp_streq(tok, "-void")); }
-+
- typedef struct {
-   char *ret, *where, *head;
-   int from_rbs;
-@@ -765,7 +770,7 @@ static const char *seed_field_split(const char *field, char *name, size_t n) {
- }
- 
- static int seed_nfields(const char *list) {
--  if (!list || !*list || sp_streq(list, "-")) return 0;
-+  if (!list || !*list || seed_pins_nothing(list)) return 0;
-   int n = 1;
-   for (const char *q = list; *q; q++) n += *q == ',';
-   return n;
-@@ -776,7 +781,7 @@ static int seed_nfields(const char *list) {
-    (empty fields count too, so a skipped middle parameter shifts nothing).
-    -1 past the end or for a name the scope has no parameter of. */
- static int seed_field_param(const Scope *s, const char *list, int i, char *buf, size_t n) {
--  if (!list || !*list || sp_streq(list, "-")) return -1;
-+  if (!list || !*list || seed_pins_nothing(list)) return -1;
-   int pos = 0;
-   const char *p = list;
-   for (int k = 0; ; k++) {
-@@ -1345,6 +1350,7 @@ static TyKind seed_slot_type(Compiler *c, TyKind t, const Scope *s, int slot, co
- static void seed_method(Compiler *c, Scope *s, const char *ret_tok, char *ptypes,
-                          const char *where, const char *head, int from_rbs, int replay) {
-   if (!s) return;
-+  if (ret_tok && sp_streq(ret_tok, "-void")) s->ret_rbs_void = 1;
-   int ret_nilable = 0;
-   TyKind rt = seed_slot_type(c, parse_seed_type(c, ret_tok, &ret_nilable, NULL), s, -2, NULL);
-   if (rt != TY_UNKNOWN && seed_ret_contradicts_class_body(c, s, rt, 1)) rt = TY_UNKNOWN;
-@@ -1460,7 +1466,7 @@ static void seed_declared_method(Compiler *c, Scope *s, const char *ret, char *p
-     return;
-   }
-   seed_method(c, s, NULL, params, where, head, from_rbs, 0);
--  if (!ret || !*ret || sp_streq(ret, "-")) return;
-+  if (!ret || !*ret || seed_pins_nothing(ret)) return;
-   struct RbsState *rs = rbs_state(c);
-   if (!rs->family_returns) {
-     rs->family_returns = sp_xcalloc((size_t)c->nscopes, sizeof(*rs->family_returns));
-@@ -1849,7 +1855,7 @@ static void inline_pin_record(Compiler *c, Scope *s, int ci, const char *ivar, c
- }
- 
- static int inline_seed_tok_ok(Compiler *c, const char *tok) {
--  if (!tok || !*tok || sp_streq(tok, "-")) return 1;
-+  if (!tok || !*tok || seed_pins_nothing(tok)) return 1;
-   int unpinned = 0;
-   return parse_seed_type(c, tok, NULL, &unpinned) != TY_UNKNOWN || unpinned;
- }
-@@ -1864,7 +1870,7 @@ static const char *inline_tok_union_poly(const char *t) {
-   return n && t[n - 1] == '?' ? "poly?" : "poly";
- }
- static int inline_tok_same(const char *a, const char *b) {
--  if (!a || !*a || sp_streq(a, "-") || !b || !*b || sp_streq(b, "-")) return 1;
-+  if (!a || !*a || seed_pins_nothing(a) || !b || !*b || seed_pins_nothing(b)) return 1;
-   /* a union of classes agrees where it did when every one was poly */
-   return sp_streq(inline_tok_union_poly(a), inline_tok_union_poly(b));
- }
-@@ -1893,7 +1899,7 @@ static const char *inline_pin_at_method(const Compiler *c, const Scope *s, int p
-     const InlinePin *p = &c->rbs->inline_pins[i];
-     if (!p->s || p->def_node != s->def_node) continue;
-     const char *tok = param < 0 ? p->ret : inline_field(p->params, param, f, sizeof f);
--    if (tok && *tok && !sp_streq(tok, "-")) return p->where;
-+    if (tok && *tok && !seed_pins_nothing(tok)) return p->where;
-   }
-   return NULL;
- }
 diff --git a/src/codegen_fold.c b/src/codegen_fold.c
-index 7cd681359a..7af3e58c8d 100644
+index 575b31381f..ce0b12f580 100644
 --- a/src/codegen_fold.c
 +++ b/src/codegen_fold.c
 @@ -9240,6 +9240,10 @@ static int param_rebound_first(Compiler *c, Scope *m, const char *name) {
@@ -168,22 +90,8 @@ index 7cd681359a..7af3e58c8d 100644
    const NodeTable *nt = c->nt;
    const int *par = comp_parent_map(c);
    /* (from above the argument: one that is a call, `sb.items`, is not the
-@@ -9252,6 +9256,13 @@ static int param_answered(Compiler *c, Scope *m, const char *name, int provided)
-      receiver that may be nil) */
-   if (call >= 0 && vp_dropped(nt, par, call)) return 0;
-   if (call >= 0 && !an_def_value_used(nt, par, call)) return 0;
-+  /* (...nor is one that ends a method declared `void`: what the walk above
-+     cannot follow, in a program that calls methods by computed names, the
-+     declaration says) */
-+  VpUp up;
-+  int def = call >= 0 && vp_climb(nt, par, call, VPS_ALL, &up) == VPU_ENDED ? vp_up_def(nt, &up) : -1;
-+  for (int s = 1; def >= 0 && s < c->nscopes; s++)
-+    if (c->scopes[s].def_node == def && c->scopes[s].ret_rbs_void) return 0;
-   int lv[256];
-   int n = method_value_leaves_or_nil(c, (int)(m - c->scopes), lv, 256);
-   if (n < 0) return 1;
 diff --git a/src/compiler.h b/src/compiler.h
-index f26ecc7914..41b0c3ebb9 100644
+index f26ecc7914..f3e7c3e415 100644
 --- a/src/compiler.h
 +++ b/src/compiler.h
 @@ -676,6 +676,9 @@ typedef struct {
@@ -196,32 +104,6 @@ index f26ecc7914..41b0c3ebb9 100644
    enum { ENTRY_NONE, ENTRY_DISPATCH, ENTRY_TABLE, ENTRY_NAMED } entry;
    int version_n, main_n;
    unsigned char cand_bound; /* a call on a poly receiver bound its arguments
-@@ -895,6 +898,8 @@ typedef struct {
-   int ret_rbs_box_held; /* a box reached that container seed while the
-                           fixpoint ran and the seed held: the settled types
-                           decide (ret_seed_holds, an_settle_seed_boxes) */
-+  unsigned char ret_rbs_void; /* declared `void`: the value is inferred, and
-+                                 nobody is to use it (param_answered) */
-   unsigned char ret_rbs_cont; /* a container return seed (RBS_CONT_HASH, a
-                           Hash; RBS_CONT_ARRAY, an Array) gave way to the box
-                           the body answers (ret_seed_holds): the slot stays
-diff --git a/src/rbs_map.c b/src/rbs_map.c
-index d7f4f147e4..b3e87b63e6 100644
---- a/src/rbs_map.c
-+++ b/src/rbs_map.c
-@@ -686,10 +686,10 @@ bool map_type(rbs_parser_t *p, rbs_node_t *node,
-         case RBS_TYPES_BASES_VOID:
-             /* void only appears as a return type, and says the value is not
-              * meant to be used -- not what it is: the method still answers
--             * its body's value, and a caller may use it. "-" pins nothing
-+             * its body's value, and a caller may use it. "-void" pins nothing
-              * (the analyzer reads no type from it), so inference keeps the
-              * return; it was "nil", which emptied that value. */
--            sbuf_set(out, "-", 1);
-+            sbuf_set(out, "-void", 5);
-             return true;
-         case RBS_TYPES_BASES_ANY:
-             /* `untyped` in RBS == anything. Spinel's nearest is poly
 diff --git a/test/inline_rbs_array_param_unread_return.rb b/test/inline_rbs_array_param_unread_return.rb
 new file mode 100644
 index 0000000000..f5688352b1
@@ -274,160 +156,3 @@ index 0000000000..3123992a24
 +["A", "BC", "hi a", "hi bc", "A", "BC"]
 +["a", "bc"]
 +[1, 2]
-diff --git a/test/inline_rbs_array_param_void_caller.rb b/test/inline_rbs_array_param_void_caller.rb
-new file mode 100644
-index 0000000000..d418dfcefa
---- /dev/null
-+++ b/test/inline_rbs_array_param_void_caller.rb
-@@ -0,0 +1,26 @@
-+# The same as inline_rbs_array_param_unread_return.rb in a program that calls
-+# methods by computed names (json's library does), where no walk tells who
-+# reads a value: a call that ends a method declared `void` hands the converted
-+# copy to nobody.
-+class Desk
-+  def initialize
-+    @seen = []
-+  end
-+
-+  #: (Array[String]) -> void
-+  def tell(names)
-+    names.each { |name| @seen << name.upcase }
-+  end
-+
-+  #: (Array[untyped], bool) -> void
-+  def by_length(names, long)
-+    long ? tell(names.reverse) : tell(names)
-+  end
-+
-+  attr_reader :seen
-+end
-+
-+mixed = ["a", 1, "bc"].select { |value| value.is_a?(String) }
-+desk = Desk.new
-+desk.by_length(mixed, mixed.size > 5)
-+p desk.public_send(ARGV[0] || "seen"), mixed
-diff --git a/test/inline_rbs_array_param_void_caller.rb.expected b/test/inline_rbs_array_param_void_caller.rb.expected
-new file mode 100644
-index 0000000000..7449749913
---- /dev/null
-+++ b/test/inline_rbs_array_param_void_caller.rb.expected
-@@ -0,0 +1,2 @@
-+["A", "BC"]
-+["a", "bc"]
-diff --git a/test/rbs/aliases.seed.expected b/test/rbs/aliases.seed.expected
-index 080b83e9b0..613e967674 100644
---- a/test/rbs/aliases.seed.expected
-+++ b/test/rbs/aliases.seed.expected
-@@ -5,11 +5,11 @@ meth words str_array str_array
- meth pay int sym_poly_hash
- meth patch poly_array str_array
- meth top_patch poly_array poly_array
--meth nilable - int?
-+meth nilable -void int?
- meth chosen int int
- meth mixed poly_array poly
--meth generic - -
--meth inner - str_int_hash
-+meth generic -void -
-+meth inner -void str_int_hash
- meth unknown int -
- meth cyclic int -
- meth nil_cyclic - -
-diff --git a/test/rbs/dropped_sigs.seed.expected b/test/rbs/dropped_sigs.seed.expected
-index 57a5a25e7d..57c18927b9 100644
---- a/test/rbs/dropped_sigs.seed.expected
-+++ b/test/rbs/dropped_sigs.seed.expected
-@@ -1,6 +1,6 @@
- class DroppedSigs
--meth opt - string
--meth rest - -
--meth trailing - int,string,int
--meth restkw - -
-+meth opt -void string
-+meth rest -void -
-+meth trailing -void int,string,int
-+meth restkw -void -
- meth kept int int
-diff --git a/test/rbs/dropped_types.seed.expected b/test/rbs/dropped_types.seed.expected
-index 222f11b8d1..0e7d7a1219 100644
---- a/test/rbs/dropped_types.seed.expected
-+++ b/test/rbs/dropped_types.seed.expected
-@@ -1,8 +1,8 @@
- class DroppedTypes
--meth c - -
--meth d - -
--meth e - -
-+meth c -void -
-+meth d -void -
-+meth e -void -
- meth f - int,string
--meth g - -
--meth h - -
-+meth g -void -
-+meth h -void -
- meth kept int int
-diff --git a/test/rbs/keyword_order.seed.expected b/test/rbs/keyword_order.seed.expected
-index d54f1c2a58..1f1f9ab76c 100644
---- a/test/rbs/keyword_order.seed.expected
-+++ b/test/rbs/keyword_order.seed.expected
-@@ -1,4 +1,4 @@
- class KeywordOrder
--meth opt_first - a:int,b:string
--meth req_first - b:string,a:int
--meth mixed - int,a:int,b:string,c:float
-+meth opt_first -void a:int,b:string
-+meth req_first -void b:string,a:int
-+meth mixed -void int,a:int,b:string,c:float
-diff --git a/test/rbs/records.seed.expected b/test/rbs/records.seed.expected
-index 77fb4a9013..5317a188f4 100644
---- a/test/rbs/records.seed.expected
-+++ b/test/rbs/records.seed.expected
-@@ -1,8 +1,8 @@
- class Records
- meth sym sym_poly_hash sym_poly_hash
--meth sym_arrow - sym_poly_hash
--meth str - str_poly_hash
--meth mixed - poly
--meth other - poly
-+meth sym_arrow -void sym_poly_hash
-+meth str -void str_poly_hash
-+meth mixed -void poly
-+meth other -void poly
- meth aliased sym_poly_hash sym_poly_hash
--meth listed - poly_array
-+meth listed -void poly_array
-diff --git a/test/rbs/scalars.seed.expected b/test/rbs/scalars.seed.expected
-index c56b078446..b22d3fe42d 100644
---- a/test/rbs/scalars.seed.expected
-+++ b/test/rbs/scalars.seed.expected
-@@ -6,4 +6,4 @@ meth y symbol symbol
- meth b bool bool
- meth t bool bool
- meth n nil nil
--meth v - -
-+meth v -void -
-diff --git a/test/rbs/self_params.seed.expected b/test/rbs/self_params.seed.expected
-index bdd88ba311..7e126e8465 100644
---- a/test/rbs/self_params.seed.expected
-+++ b/test/rbs/self_params.seed.expected
-@@ -1,6 +1,6 @@
- class SelfParams
--meth a - obj_SelfParams
-+meth a -void obj_SelfParams
- meth b obj_SelfParams? obj_SelfParams
--cmeth c - -
-+cmeth c -void -
- class SelfMixin
--meth d - -
-+meth d -void -
-diff --git a/test/rbs/union_poly.seed.expected b/test/rbs/union_poly.seed.expected
-index 345806f343..18caaa745b 100644
---- a/test/rbs/union_poly.seed.expected
-+++ b/test/rbs/union_poly.seed.expected
-@@ -1,4 +1,4 @@
- class Unions
- meth two poly poly
--meth three - poly
--meth with_nil - poly
-+meth three -void poly
-+meth with_nil -void poly

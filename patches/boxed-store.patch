@@ -1,8 +1,8 @@
 diff --git a/src/analyze.c b/src/analyze.c
-index 39c5197423..340e80bc37 100644
+index 13cc3092d5..56e23e27df 100644
 --- a/src/analyze.c
 +++ b/src/analyze.c
-@@ -67342,6 +67342,18 @@ static void an_phase_reconcile_check(Compiler *c) {
+@@ -67128,6 +67128,18 @@ static void reconcile_hash_store_calls(Compiler *c) {
        if (sdrop) nt_node_set_ref((NodeTable *)c->nt, sid, "block", -1);
      }
    }
@@ -18,9 +18,9 @@ index 39c5197423..340e80bc37 100644
 +    const int *sav = nt_call_args(c->nt, sid, &sac);
 +    if (sac == 2 && !nt_argv_has_splat(c->nt, sav, sac)) nt_node_set_str((NodeTable *)c->nt, sid, "name", "store");
 +  }
-   mark_scan_rtchecks(c);
-   AN_STEP_V("mark_struct_aset_targets", mark_struct_aset_targets(c));
+ }
  
+ /* The final reconciliation and checks: hash literals and locals against their variables, operators on poly receivers, the rounds over the ivars' final types, lifted proc captures, array-or-nil slots, late poly arrays, then the seed contradictions and the late refusals (analyze_program's steps, in their order) */
 diff --git a/test/boxed_store_on_no_hash.rb b/test/boxed_store_on_no_hash.rb
 new file mode 100644
 index 0000000000..542e415c75

@@ -4,7 +4,7 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1227-1]
+    branches: [ci/fork-gates-1227-2]
 permissions:
   contents: read
 env:
@@ -22,11 +22,12 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - process-exit@4c5ea85ceea5290eab50ca2d3418491c08ee3c66
-          - unheld-array-arg@4c5ea85ceea5290eab50ca2d3418491c08ee3c66
-          - boxed-store@4c5ea85ceea5290eab50ca2d3418491c08ee3c66
-          - boxed-index-read@4c5ea85ceea5290eab50ca2d3418491c08ee3c66
-          - unmodified@4c5ea85ceea5290eab50ca2d3418491c08ee3c66
+          - android-execinfo@590b74523119f8100321da96cfe6ca5f56c016fe
+          - process-exit@590b74523119f8100321da96cfe6ca5f56c016fe
+          - unheld-array-arg@590b74523119f8100321da96cfe6ca5f56c016fe
+          - boxed-store@590b74523119f8100321da96cfe6ca5f56c016fe
+          - boxed-index-read@590b74523119f8100321da96cfe6ca5f56c016fe
+          - unmodified@590b74523119f8100321da96cfe6ca5f56c016fe
         leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest]
     env:
       FIXAT: ${{ matrix.fix }}
@@ -84,9 +85,11 @@ jobs:
           bad=0
           for t in $(git diff --cached --name-only -- test packages | grep '\.rb$'); do
             test -f "$t.expected" || continue
-            if ! bin/spinel "$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile: $t"; tail -5 ../cc.log; bad=1
-            elif timeout 60 ../exe 2>../err | diff - "$t.expected"; then echo "passes: $t"
-            else echo "wrong answer: $t"; head -5 ../err; bad=1; fi
+            for m in raise promote; do
+              if ! bin/spinel --int-overflow=$m "$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile ($m): $t"; tail -5 ../cc.log; bad=1
+              elif timeout 60 ../exe 2>../err | diff - "$t.expected"; then echo "passes ($m): $t"
+              else echo "wrong answer ($m): $t"; head -5 ../err; bad=1; fi
+            done
           done
           exit $bad
       - name: Run the leg
