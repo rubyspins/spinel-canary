@@ -1,0 +1,331 @@
+diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
+index 25073984f..c0b259c91 100644
+--- a/lib/sp_poly_cold.c
++++ b/lib/sp_poly_cold.c
+@@ -1944,7 +1944,8 @@ sp_RbVal sp_poly_slice(sp_RbVal a, sp_int start, sp_int len)
+     /* a slice of a pointer array is a fresh general Array of the same rows or
+        objects, by reference (#4486) */
+     case SP_BUILTIN_PTR_ARRAY:  return sp_box_poly_array(sp_PolyArray_slice(sp_PtrArray_to_poly((sp_PtrArray*)a.v.p), start, len));
+-    default: return sp_box_nil();
++    /* (a program object with a [] of its own is dispatched before this) */
++    default: if (!sp_poly_is_array_kind(a.cls_id)) sp_raise_poly_nomethod("[]", a); return sp_box_nil();
+   }
+ }
+ 
+@@ -8462,6 +8463,23 @@ SP_NORETURN SP_COLD void sp_raise_no_str_conversion(sp_RbVal v) {
+   sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into String", sp_poly_class_name(v)));
+ }
+ 
++/* `v[]` where v is no kind the call's own count checks know (a builtin with a range for `[]`) and no Proc: a Struct
++   and a Thread take one key, any other value has no `[]`. */
++SP_COLD void sp_poly_aref_none(sp_RbVal v) {
++  SP_GC_ROOT_RBVAL(v);
++  if (v.tag == SP_TAG_OBJ && (v.cls_id == SP_BUILTIN_THREAD || sp_poly_struct_size(v) >= 0)) sp_raise_arity(0, 1, 1, NULL);
++  sp_raise_nomethod(sp_nomethod_msg("[]", v));
++}
++/* `v[a, b] = x` where v is no String nor Array: a Hash's, a Struct's and a Thread's `[]=` take one key and the
++   value, and any other value has none. The store left all of them as they were and said nothing. */
++SP_COLD static void sp_poly_splice_chk(sp_RbVal v) {
++  if (v.tag == SP_TAG_OBJ && sp_poly_is_array_kind(v.cls_id)) return;
++  if (sp_poly_root_defines("[]=")) return;
++  SP_GC_ROOT_RBVAL(v);
++  if (v.tag == SP_TAG_OBJ && (sp_poly_is_hash_kind(v.cls_id) || v.cls_id == SP_BUILTIN_THREAD || sp_poly_struct_size(v) >= 0))
++    sp_raise_arity(3, 2, 2, NULL);
++  sp_raise_nomethod(sp_nomethod_msg("[]=", v));
++}
+ /* recv[key, n] = src with a key whose class is known only at run time: a
+    String picks the form by the key's class (sp_str_aset_box_key3, a
+    Regexp's group among them); anything else takes a start and a length */
+@@ -8471,6 +8489,7 @@ sp_RbVal sp_poly_splice_key(sp_RbVal recv, sp_RbVal key, sp_RbVal n, sp_RbVal sr
+     (void)sp_str_aset_box_key3((sp_String *)recv.v.p, key, n, src);
+     return recv;
+   }
++  sp_poly_splice_chk(recv);
+   /* a frozen Array raises before the start and length convert */
+   if (recv.tag == SP_TAG_OBJ && recv.v.p && sp_poly_is_array_kind(recv.cls_id) && sp_poly_frozen(recv))
+     sp_raise_frozen_array_v(recv);
+@@ -8487,6 +8506,7 @@ sp_RbVal sp_poly_splice(sp_RbVal recv, sp_int start, sp_int len, sp_RbVal src) {
+     sp_String_splice_chars(s, start, len, rep, single_byte, 0);
+     return recv;
+   }
++  sp_poly_splice_chk(recv);
+   if (recv.tag != SP_TAG_OBJ) return recv;
+   sp_int alen = sp_poly_arr_len(recv);
+   sp_int s = start < 0 ? start + alen : start;
+@@ -11995,6 +12015,8 @@ sp_RbVal sp_poly_splice_range(sp_RbVal recv, sp_Range r, sp_RbVal src) {
+      object with []=) takes the Range as its key, stored in place */
+   if (!(recv.tag == SP_TAG_OBJ && sp_poly_is_array_kind(recv.cls_id))) {
+     SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(src);
++    /* (a Data has members but no []=) */
++    if (recv.tag == SP_TAG_OBJ && recv.cls_id >= 0 && sp_obj_is_data_fn && sp_obj_is_data_fn(recv.cls_id)) sp_raise_poly_nomethod("[]=", recv);
+     (void)sp_poly_set_poly(recv, sp_box_range(r), src);
+     return recv;
+   }
+diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
+index a5a54e48f..3a9ccb3a9 100644
+--- a/lib/spinel_rt.h
++++ b/lib/spinel_rt.h
+@@ -8500,6 +8500,7 @@ sp_int sp_poly_arr_misfit(sp_RbVal orig, const sp_PolyArray *work);
+ int sp_poly_splice_unboxed(sp_RbVal recv, sp_int start, sp_int len, sp_PolyArray *src);
+ sp_RbVal sp_poly_splice(sp_RbVal recv, sp_int start, sp_int len, sp_RbVal src);
+ sp_RbVal sp_poly_splice_key(sp_RbVal recv, sp_RbVal key, sp_RbVal n, sp_RbVal src);
++SP_COLD void sp_poly_aref_none(sp_RbVal v);
+ /* Resolve a String store's range before the replacement can change its length. */
+ void sp_str_aset_range_span(sp_Range original, sp_int len, sp_int *first, sp_int *count);
+ /* `arr[range] = src` on a poly receiver: resolve beginless (-> 0) and
+diff --git a/src/codegen_call_method.c b/src/codegen_call_method.c
+index a8dbcfbc9..8f307f4f5 100644
+--- a/src/codegen_call_method.c
++++ b/src/codegen_call_method.c
+@@ -6661,6 +6661,8 @@ int emit_call_poly_callable_arms(Compiler *c, int id, Buf *b, const NodeTable *n
+         buf_puts(b, ") ? ");
+         snprintf(yield_else, sizeof yield_else,
+                  " : (sp_raise_nomethod(sp_nomethod_msg(\"%s\", _t%d)), sp_box_nil()))", name, t);
++        /* (a Struct's and a Thread's [] miss an argument) */
++        if (is_aref0) snprintf(yield_else, sizeof yield_else, " : (sp_poly_aref_none(_t%d), sp_box_nil()))", t);
+       }
+       /* the poly callable may be a Proc or a bound Method (different ABIs).
+          Under promote the bound method is poly-signatured, so call it through
+diff --git a/test/boxed_index_argument_counts.rb b/test/boxed_index_argument_counts.rb
+new file mode 100644
+index 000000000..b32ca56f6
+--- /dev/null
++++ b/test/boxed_index_argument_counts.rb
+@@ -0,0 +1,30 @@
++# `[]` and `[]=` with none, two or three arguments on a value of any class: the
++# count a class does not take is an ArgumentError, a class with no such method
++# a NoMethodError. A store of two keys used to leave the value as it was.
++S = Struct.new(:q)
++D = Data.define(:q)
++class Below < Struct.new(:a); end
++class Plain; end
++def try
++  yield
++rescue StandardError => e
++  puts "#{e.class}: #{e.message}"
++end
++
++NONE = [S.new(1), Below.new(2), D.new(q: 1), Plain.new, 5, 2**70, 1.5, nil, true, :sym, 1..2, 1r,
++        "ab".match(/a/), Time.at(0), /a/, $stdout, Thread.current, Random.new(1), [1].each, {1 => 2}, {a: 1}]
++HOLD = [[1, 2, 3], ["a", "b"], [1.5, 2.5], [:a, 1], +"str"]
++
++(NONE + HOLD).each { |x| try { p x[] } }
++NONE.each { |x| try { p x[0, 1] } unless x.is_a?(Integer) }
++HOLD.each { |x| p x[0, 1] }
++
++NONE.each { |x| try { x[0, 1] = "z"; puts "stored" } }
++i = 0
++NONE.each { |x| try { x[i, "a".size] = x; puts "stored" } }
++NONE.each { |x| try { x[0, 1], y = "z", 2; puts "stored #{y}" } }
++NONE.each { |x| try { x[0..1] = "z"; puts "stored" } unless x.is_a?(Hash) }
++HOLD.each { |x| x[0, 1] = x[1, 1]; p x }
++
++rows = [[1, 2], nil, S.new(3)]
++3.times { |r| try { rows[r][0, 1] = [7, 8]; p rows[r] } }
+diff --git a/test/boxed_index_argument_counts.rb.expected b/test/boxed_index_argument_counts.rb.expected
+new file mode 100644
+index 000000000..fbdde19b9
+--- /dev/null
++++ b/test/boxed_index_argument_counts.rb.expected
+@@ -0,0 +1,140 @@
++ArgumentError: wrong number of arguments (given 0, expected 1)
++ArgumentError: wrong number of arguments (given 0, expected 1)
++NoMethodError: undefined method '[]' for an instance of D
++NoMethodError: undefined method '[]' for an instance of Plain
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++NoMethodError: undefined method '[]' for an instance of Float
++NoMethodError: undefined method '[]' for nil
++NoMethodError: undefined method '[]' for true
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++NoMethodError: undefined method '[]' for an instance of Range
++NoMethodError: undefined method '[]' for an instance of Rational
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++NoMethodError: undefined method '[]' for an instance of Time
++NoMethodError: undefined method '[]' for an instance of Regexp
++NoMethodError: undefined method '[]' for an instance of IO
++ArgumentError: wrong number of arguments (given 0, expected 1)
++NoMethodError: undefined method '[]' for an instance of Random
++NoMethodError: undefined method '[]' for an instance of Enumerator
++ArgumentError: wrong number of arguments (given 0, expected 1)
++ArgumentError: wrong number of arguments (given 0, expected 1)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 2, expected 1)
++ArgumentError: wrong number of arguments (given 2, expected 1)
++NoMethodError: undefined method '[]' for an instance of D
++NoMethodError: undefined method '[]' for an instance of Plain
++NoMethodError: undefined method '[]' for an instance of Float
++NoMethodError: undefined method '[]' for nil
++NoMethodError: undefined method '[]' for true
++"s"
++NoMethodError: undefined method '[]' for an instance of Range
++NoMethodError: undefined method '[]' for an instance of Rational
++["a"]
++NoMethodError: undefined method '[]' for an instance of Time
++NoMethodError: undefined method '[]' for an instance of Regexp
++NoMethodError: undefined method '[]' for an instance of IO
++ArgumentError: wrong number of arguments (given 2, expected 1)
++NoMethodError: undefined method '[]' for an instance of Random
++NoMethodError: undefined method '[]' for an instance of Enumerator
++ArgumentError: wrong number of arguments (given 2, expected 1)
++ArgumentError: wrong number of arguments (given 2, expected 1)
++[1]
++["a"]
++[1.5]
++[:a]
++"s"
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of D
++NoMethodError: undefined method '[]=' for an instance of Plain
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Float
++NoMethodError: undefined method '[]=' for nil
++NoMethodError: undefined method '[]=' for true
++NoMethodError: undefined method '[]=' for an instance of Symbol
++NoMethodError: undefined method '[]=' for an instance of Range
++NoMethodError: undefined method '[]=' for an instance of Rational
++NoMethodError: undefined method '[]=' for an instance of MatchData
++NoMethodError: undefined method '[]=' for an instance of Time
++NoMethodError: undefined method '[]=' for an instance of Regexp
++NoMethodError: undefined method '[]=' for an instance of IO
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of Random
++NoMethodError: undefined method '[]=' for an instance of Enumerator
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of D
++NoMethodError: undefined method '[]=' for an instance of Plain
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Float
++NoMethodError: undefined method '[]=' for nil
++NoMethodError: undefined method '[]=' for true
++NoMethodError: undefined method '[]=' for an instance of Symbol
++NoMethodError: undefined method '[]=' for an instance of Range
++NoMethodError: undefined method '[]=' for an instance of Rational
++NoMethodError: undefined method '[]=' for an instance of MatchData
++NoMethodError: undefined method '[]=' for an instance of Time
++NoMethodError: undefined method '[]=' for an instance of Regexp
++NoMethodError: undefined method '[]=' for an instance of IO
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of Random
++NoMethodError: undefined method '[]=' for an instance of Enumerator
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of D
++NoMethodError: undefined method '[]=' for an instance of Plain
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Float
++NoMethodError: undefined method '[]=' for nil
++NoMethodError: undefined method '[]=' for true
++NoMethodError: undefined method '[]=' for an instance of Symbol
++NoMethodError: undefined method '[]=' for an instance of Range
++NoMethodError: undefined method '[]=' for an instance of Rational
++NoMethodError: undefined method '[]=' for an instance of MatchData
++NoMethodError: undefined method '[]=' for an instance of Time
++NoMethodError: undefined method '[]=' for an instance of Regexp
++NoMethodError: undefined method '[]=' for an instance of IO
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of Random
++NoMethodError: undefined method '[]=' for an instance of Enumerator
++ArgumentError: wrong number of arguments (given 3, expected 2)
++ArgumentError: wrong number of arguments (given 3, expected 2)
++TypeError: no implicit conversion of Range into Integer
++TypeError: no implicit conversion of Range into Integer
++NoMethodError: undefined method '[]=' for an instance of D
++NoMethodError: undefined method '[]=' for an instance of Plain
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Integer
++NoMethodError: undefined method '[]=' for an instance of Float
++NoMethodError: undefined method '[]=' for nil
++NoMethodError: undefined method '[]=' for true
++NoMethodError: undefined method '[]=' for an instance of Symbol
++NoMethodError: undefined method '[]=' for an instance of Range
++NoMethodError: undefined method '[]=' for an instance of Rational
++NoMethodError: undefined method '[]=' for an instance of MatchData
++NoMethodError: undefined method '[]=' for an instance of Time
++NoMethodError: undefined method '[]=' for an instance of Regexp
++NoMethodError: undefined method '[]=' for an instance of IO
++TypeError: 0..1 is not a symbol nor a string
++NoMethodError: undefined method '[]=' for an instance of Random
++NoMethodError: undefined method '[]=' for an instance of Enumerator
++[2, 2, 3]
++["b", "b"]
++[2.5, 2.5]
++[1, 1]
++"ttr"
++[7, 8, 2]
++NoMethodError: undefined method '[]=' for nil
++ArgumentError: wrong number of arguments (given 3, expected 2)
+diff --git a/test/boxed_index_argument_counts_own_method.rb b/test/boxed_index_argument_counts_own_method.rb
+new file mode 100644
+index 000000000..80faecd8f
+--- /dev/null
++++ b/test/boxed_index_argument_counts_own_method.rb
+@@ -0,0 +1,21 @@
++# `[]` and `[]=` with a count the class does not take, on a value of any class
++# in a program where one class has both methods.
++S = Struct.new(:q)
++class Plain; end
++class Own
++  def [](a, b = 0) = "own #{a} #{b}"
++  def []=(a, b, c)
++    puts "own #{a} #{b} #{c}"
++  end
++end
++
++def try
++  yield
++rescue StandardError => e
++  puts "#{e.class}: #{e.message}"
++end
++
++ALL = [Own.new, S.new(1), Plain.new, 1.5, nil, 1..2, Time.at(0), {1 => 2}, [1, 2, 3]]
++ALL.each { |x| try { p x[] } }
++ALL.each { |x| try { p x[0, 1] } }
++ALL.each { |x| try { x[0, 1] = 5; puts "stored" } }
+diff --git a/test/boxed_index_argument_counts_own_method.rb.expected b/test/boxed_index_argument_counts_own_method.rb.expected
+new file mode 100644
+index 000000000..4a6b26fb3
+--- /dev/null
++++ b/test/boxed_index_argument_counts_own_method.rb.expected
+@@ -0,0 +1,28 @@
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++ArgumentError: wrong number of arguments (given 0, expected 1)
++NoMethodError: undefined method '[]' for an instance of Plain
++NoMethodError: undefined method '[]' for an instance of Float
++NoMethodError: undefined method '[]' for nil
++NoMethodError: undefined method '[]' for an instance of Range
++NoMethodError: undefined method '[]' for an instance of Time
++ArgumentError: wrong number of arguments (given 0, expected 1)
++ArgumentError: wrong number of arguments (given 0, expected 1..2)
++"own 0 1"
++ArgumentError: wrong number of arguments (given 2, expected 1)
++NoMethodError: undefined method '[]' for an instance of Plain
++NoMethodError: undefined method '[]' for an instance of Float
++NoMethodError: undefined method '[]' for nil
++NoMethodError: undefined method '[]' for an instance of Range
++NoMethodError: undefined method '[]' for an instance of Time
++ArgumentError: wrong number of arguments (given 2, expected 1)
++[1]
++own 0 1 5
++stored
++ArgumentError: wrong number of arguments (given 3, expected 2)
++NoMethodError: undefined method '[]=' for an instance of Plain
++NoMethodError: undefined method '[]=' for an instance of Float
++NoMethodError: undefined method '[]=' for nil
++NoMethodError: undefined method '[]=' for an instance of Range
++NoMethodError: undefined method '[]=' for an instance of Time
++ArgumentError: wrong number of arguments (given 3, expected 2)
++stored
