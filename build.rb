@@ -2,14 +2,21 @@ require_relative "revisions"
 require "fileutils"
 
 module Canary
+  # What to fetch: the commit to test and, when a candidate names one, the matz commit to merge in.
+  def self.sources(snapshot, lane)
+    upstream = snapshot["upstream"] if lane == "candidate"
+    list = [[snapshot.fetch("repository", "rubyspins/spinel"), snapshot.fetch("fork")]]
+    list << ["matz/spinel", upstream] if upstream
+    raise "invalid SHA" unless list.all? { |_, sha| SHA.match?(sha) }
+    list
+  end
+
   def self.prepare(snapshot, lane)
-    fork = snapshot.fetch("fork")
-    upstream = snapshot.fetch("upstream") if lane == "candidate"
-    raise "invalid SHA" unless [fork, upstream].compact.all? { |v| SHA.match?(v) }
+    list = sources(snapshot, lane)
+    fork, upstream = list.map(&:last)
     capture("git", "init", "-q", "compiler")
     Dir.chdir("compiler") do
-      [[snapshot.fetch("repository", "rubyspins/spinel"), fork], ["matz/spinel", upstream]].each do |repository, sha|
-        next unless sha
+      list.each do |repository, sha|
         capture("git", "fetch", "--no-tags", "--filter=blob:none", "https://github.com/#{repository}.git", sha)
       end
       sha = merge(fork, upstream)
