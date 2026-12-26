@@ -4,6 +4,14 @@ case "$PROJECT" in
   spin-campfire)
     sudo apt-get update
     sudo apt-get install -y libvips-dev ffmpeg poppler-utils libsqlite3-dev ;;
+  spin-jobs)
+    sudo service postgresql start
+    sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE USER spinjobs WITH PASSWORD 'spinjobs'"
+    sudo -u postgres createdb -O spinjobs spinjobs_check ;;
+  spin-cast)
+    sudo service postgresql start
+    sudo -u postgres psql -v ON_ERROR_STOP=1 -c "ALTER USER postgres WITH PASSWORD 'postgres'"
+    sudo -u postgres createdb spin_cast_test ;;
   spinoff)
     sudo service postgresql start
     sudo -u postgres psql -v ON_ERROR_STOP=1 -c "CREATE USER spinoff WITH PASSWORD 'spinoff'"

@@ -1,10 +1,10 @@
 require "json"
-require "digest"
 require "open3"
 require_relative "matrix"
 
 module Canary
   OS = %w[ubuntu-24.04 ubuntu-24.04-arm]
+  RELEASE = /\A\d{4}(?:\.\d+)+\z/
   HISTORY = {
     "spinoff"=>"38e8d6783ab37c544b110a388ae5197410fbb639",
     "spin-jobs"=>"aedfd466d10bdb5f5e9a7ea5cd46268f53e6f5ae",
@@ -17,34 +17,28 @@ module Canary
   end
 
   def self.revision(repo, ref = "HEAD")
-    raise "invalid revision" unless /\A(?:HEAD|[a-f0-9]{7,40})\z/.match?(ref)
+    raise "invalid revision" unless /\A(?:HEAD|edge|[a-f0-9]{7,40})\z/.match?(ref) || RELEASE.match?(ref)
     sha = capture("gh", "api", "repos/#{repo}/commits/#{ref}", "--jq", ".sha")
     raise "invalid commit" unless SHA.match?(sha)
     sha
   end
 
-  def self.snapshot(fork: "", upstream: "", replay: false)
-    f = revision("rubyspins/spinel", fork.empty? ? "HEAD" : fork)
-    u = revision("matz/spinel", upstream.empty? ? "HEAD" : upstream) unless replay
-    gems = replay ? HISTORY : GEMS.keys.to_h { |n| [n, revision("rubyspins/#{n}")] }
-    {"fork"=>f, "upstream"=>u, "gems"=>gems, "config"=>ENV.fetch("GITHUB_SHA"), "replay"=>replay}
+  # What one run tests. spinel is a commit or branch of rubyspins/spinel, or a matz/spinel
+  # release. upstream, a matz/spinel commit, is merged into it first. gems maps projects to
+  # commits other than their default branch's.
+  def self.snapshot(spinel: "edge", upstream: "", channel: "edge", gems: {})
+    names = channel(channel)
+    raise "unknown project" unless (gems.keys - GEMS.keys).empty?
+    release = spinel.match?(RELEASE)
+    raise "a release takes no upstream" if release && !upstream.empty?
+    snapshot = {"repository" => release ? "matz/spinel" : "rubyspins/spinel"}
+    snapshot["fork"] = revision(snapshot["repository"], spinel)
+    snapshot["upstream"] = revision("matz/spinel", upstream) unless upstream.empty?
+    snapshot["gems"] = names.to_h { |n| [n, gems[n] || revision("rubyspins/#{n}")] }
+    snapshot
   end
 
-  def self.key(snapshot, lane)
-    data = snapshot.dup
-    data.delete("upstream") if lane == "baseline"
-    Digest::SHA256.hexdigest(JSON.generate(data.sort))
-  end
-
-  def self.pending(snapshot, state)
-    lanes = snapshot["replay"] ? ["baseline"] : %w[baseline candidate]
-    lanes.reject do |lane|
-      record = state[lane] || {}
-      !snapshot["replay"] && record["key"] == key(snapshot, lane) && record["complete"]
-    end
-  end
-
-  # Identical commit IDs on both build hosts and in the publisher.
+  # Identical commit IDs on both build hosts.
   def self.merge(fork, upstream)
     return fork unless upstream && !system("git", "merge-base", "--is-ancestor", upstream, fork)
     output, status = Open3.capture2("git", "merge-tree", "--write-tree", fork, upstream)

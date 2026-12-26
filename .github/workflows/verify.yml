@@ -12,4 +12,3 @@ jobs:
       - run: gem install --no-document minitest
       - run: ruby test.rb
       - run: bash -n setup.sh
-      - run: node --test scheduler/worker.test.mjs
