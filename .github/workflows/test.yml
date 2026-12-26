@@ -85,3 +85,6 @@ jobs:
             checks.json
             checks.log
           retention-days: 7
+      # The replays expect failures, and replay.rb judges them.
+      - if: ${{ !cancelled() && inputs.prefix == 'live' }}
+        run: jq -se 'length > 0 and all(.[]; length > 0 and all(.[]; .status == "pass"))' checks.json
