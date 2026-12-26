@@ -53,6 +53,8 @@ jobs:
     env:
       PROJECT: ${{ matrix.project }}
       SPINOFF_PG_URL: postgres://spinoff:spinoff@127.0.0.1:5432/spinoff_test
+      SPIN_JOBS_PG_URL: postgres://spinjobs:spinjobs@127.0.0.1:5432/spinjobs_check
+      SPIN_CAST_PG_URL: postgres://postgres:postgres@127.0.0.1:5432/spin_cast_test
       LANG: C.UTF-8
     steps:
       - uses: actions/checkout@v6

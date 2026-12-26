@@ -1,28 +1,44 @@
+# Every project and its checks. channel is the Spinel a project follows: edge (the edge branch
+# of rubyspins/spinel, or for road what the latest Spin Road pins), stable (a matz/spinel
+# release) or none. The app channel is reported and never decides whether edge may move.
 spin-road:
+  channel: edge
   pin: road
   setup: [bundle install, mkdir -p build/rbs]
   checks: [bin/probe, bin/probe --rbs]
 spinoff:
-  pin: ci
+  channel: edge
+  pin: file
   setup: [bundle install]
   checks: [bundle exec bin/probe, bundle exec bin/probe --rbs, bundle exec bin/probe --bundled-sqlite, bundle exec bin/probe --postgres]
 spin-cache:
-  pin: ci
+  channel: stable
+  pin: file
   dependencies: [spinoff]
   setup: [gem install --no-document sqlite3]
   checks: [bin/verify]
 spin-jobs:
-  pin: ci
+  channel: edge
+  pin: file
   dependencies: [spinoff, spin-road]
-  setup: [gem install --no-document sqlite3 rbs]
-  checks: [bin/verify]
+  setup:
+    - gem install --no-document sqlite3 rbs pg
+    # The Spinoff its PostgreSQL job uses. Old commits, which the replay checks, have none.
+    - >-
+      ref=$(sed -n 's/.*SPINOFF_PG_REF: *\(v[0-9.]*\).*/\1/p' .github/workflows/ci.yml);
+      [ -z "$ref" ] || git clone -q --depth 1 --branch "$ref" https://github.com/rubyspins/spinoff.git ../spinoff-pg
+  checks:
+    - bin/verify
+    - '[ ! -x bin/check_postgres ] || SPINOFF_LIB="$PWD/../spinoff-pg/lib" bin/check_postgres'
 spin-storage:
-  pin: ci
+  channel: stable
+  pin: file
   dependencies: [spinoff, spin-road]
   setup: [gem install --no-document sqlite3 aws-eventstream aws-sigv4 rbs]
   checks: [bin/verify, bin/s3-check, S3_TLS=1 bin/s3-check, S3_SERVER=garage bin/s3-check]
 spin-memo: &index
-  pin: ci
+  channel: stable
+  pin: file
   ruby: "3.4"
   setup: [gem install --no-document rbs]
   checks: [bin/verify --index]
@@ -30,12 +46,33 @@ spin-unfurl:
   <<: *index
   setup: [gem install --no-document rbs nokogiri]
 spin-webpush: *index
+spin-span: *index
+spin-shogi:
+  channel: edge
+  pin: file
+  ruby: "3.4"
+  setup: [gem install --no-document rbs, bundle install]
+  checks: [bin/specs, bin/verify --index]
+spin-turbo:
+  channel: edge
+  pin: file
+  ruby: "3.4"
+  setup: [gem install --no-document rbs, bundle install]
+  checks: [bin/verify --index]
+spin-cast:
+  channel: edge
+  pin: file
+  ruby: "3.4"
+  setup: [gem install --no-document rbs puma pg, bundle install]
+  checks: [bin/verify --index]
 spin-spec:
-  pin: ci
+  channel: stable
+  pin: file
   setup: [gem install --no-document rbs]
   checks: [bin/verify, bin/spec]
 spin-profiler:
-  pin: ci
+  channel: stable
+  pin: file
   setup: [mkdir -p build]
   checks:
     - spin test
@@ -46,13 +83,16 @@ spin-profiler:
     - spinel --strict-require -I lib examples/fork_native.rb -o build/fork_native && build/fork_native
     - bin/check-rbs
 spin-bridge: &simple
+  channel: none
   checks: [bin/check]
 spin-frontend: *simple
 spin-solid: &frontend
+  channel: none
   setup: [bin/install-shared]
   checks: [bin/check]
 spin-react: *frontend
 spin-campfire:
+  channel: app
   setup: [bundle install]
   pin: env
   checks: [bin/test cruby, bin/build, bin/test native]

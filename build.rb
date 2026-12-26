@@ -8,10 +8,9 @@ module Canary
     raise "invalid SHA" unless [fork, upstream].compact.all? { |v| SHA.match?(v) }
     capture("git", "init", "-q", "compiler")
     Dir.chdir("compiler") do
-      [["rubyspins", fork], ["matz", upstream]].each do |owner, sha|
+      [[snapshot.fetch("repository", "rubyspins/spinel"), fork], ["matz/spinel", upstream]].each do |repository, sha|
         next unless sha
-        capture("git", "remote", "add", owner, "https://github.com/#{owner}/spinel.git")
-        capture("git", "fetch", "--no-tags", "--filter=blob:none", owner, sha)
+        capture("git", "fetch", "--no-tags", "--filter=blob:none", "https://github.com/#{repository}.git", sha)
       end
       sha = merge(fork, upstream)
       capture("git", "checkout", "--quiet", "--detach", sha)

@@ -1,17 +1,23 @@
-name: Read-only matrix preview
-on:
-  pull_request:
-    types: [ready_for_review]
-permissions: {contents: read}
+name: Spinel compatibility
+# agent-tools' bin/edge finds the run for a commit by this name.
+run-name: >-
+  Spinel ${{ inputs.spinel }} (${{ inputs.channel }})${{ inputs.upstream && format(' with {0}', inputs.upstream) || '' }}${{ inputs.gems != '' && inputs.gems != '{}' && ' chosen commits' || '' }}
+'on':
+  workflow_dispatch:
+    inputs:
+      spinel: {description: 'Commit of rubyspins/spinel, edge, or a matz/spinel release', type: string, default: edge}
+      channel: {description: 'Projects to test', type: choice, options: [edge, stable, app, none, all], default: edge}
+      upstream: {description: 'matz/spinel commit to merge in first', type: string}
+      gems: {description: 'Commits other than the default branch, as {"spinoff":"SHA"}', type: string}
+permissions:
+  contents: read
 jobs:
   plan:
-    if: github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     outputs:
       snapshot: ${{ steps.plan.outputs.snapshot }}
       builds: ${{ steps.plan.outputs.builds }}
       checks: ${{ steps.plan.outputs.checks }}
-      lanes: ${{ steps.plan.outputs.lanes }}
     steps:
       - uses: actions/checkout@v6
         with: {persist-credentials: false}
@@ -21,6 +27,10 @@ jobs:
         run: ruby run.rb plan
         env:
           GH_TOKEN: ${{ github.token }}
+          SPINEL: ${{ inputs.spinel }}
+          UPSTREAM: ${{ inputs.upstream }}
+          CHANNEL: ${{ inputs.channel }}
+          GEMS: ${{ inputs.gems }}
   test:
     needs: plan
     uses: ./.github/workflows/test.yml
@@ -28,7 +38,7 @@ jobs:
       snapshot: ${{ needs.plan.outputs.snapshot }}
       builds: ${{ needs.plan.outputs.builds }}
       checks: ${{ needs.plan.outputs.checks }}
-  summary:
+  report:
     needs: [plan, test]
     if: always() && !cancelled() && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
@@ -39,14 +49,12 @@ jobs:
         with: {ruby-version: '4.0'}
       - uses: actions/download-artifact@v8
         with:
-          pattern: live-build-*
+          pattern: 'live-build-*'
           path: results
       - uses: actions/download-artifact@v8
         with:
-          pattern: live-check-*
+          pattern: 'live-check-*'
           path: results
       - run: ruby run.rb report
         env:
-          MANUAL: 'true'
           SNAPSHOT: ${{ needs.plan.outputs.snapshot }}
-          LANES: ${{ needs.plan.outputs.lanes }}
