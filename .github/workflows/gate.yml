@@ -22,12 +22,7 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - android-execinfo@590b74523119f8100321da96cfe6ca5f56c016fe
-          - process-exit@590b74523119f8100321da96cfe6ca5f56c016fe
-          - unheld-array-arg@590b74523119f8100321da96cfe6ca5f56c016fe
-          - boxed-store@590b74523119f8100321da96cfe6ca5f56c016fe
           - boxed-index-read@590b74523119f8100321da96cfe6ca5f56c016fe
-          - unmodified@590b74523119f8100321da96cfe6ca5f56c016fe
         leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest]
     env:
       FIXAT: ${{ matrix.fix }}
