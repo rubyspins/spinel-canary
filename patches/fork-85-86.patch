@@ -1,5 +1,5 @@
 diff --git a/docs/int-overflow.md b/docs/int-overflow.md
-index 5a64a09923..3e53fb47a1 100644
+index 5a64a09923..43c5076b2c 100644
 --- a/docs/int-overflow.md
 +++ b/docs/int-overflow.md
 @@ -63,10 +63,14 @@ silently truncate a value the program genuinely needed. It is the fastest mode
@@ -15,26 +15,48 @@ index 5a64a09923..3e53fb47a1 100644
 +unboxed machine integers (like CRuby's fixnum), and only the ones that actually
 +overflow pay the bigint cost, so it is more practical than widening everything.
 +
-+An Array of small integers that is given a bigint is built to hold both. One
-+from `Array.new(size, integer)` always is, so its elements take twice the memory
-+of the other modes'.
++An Array of small integers stays one of machine integers unless the program
++stores a value into it that may be a bigint; then it is built to hold both, and
++its elements take twice the memory.
  
  `promote` is **experimental**: most integer code works, but coverage is not yet
  complete (some overflow paths through method arguments, closures, and certain
-diff --git a/src/analyze_infer.c b/src/analyze_infer.c
-index eb8d445f0b..68f712364e 100644
---- a/src/analyze_infer.c
-+++ b/src/analyze_infer.c
-@@ -7590,6 +7590,9 @@ static int infer_new_block(Compiler *c, int id) {
- }
- static TyKind infer_array_new_fill(Compiler *c, int fill) {
-   TyKind ft = infer_type(c, fill);
-+  /* A machine-word fill does not constrain later Integer stores to that
-+     word in promote mode. Use the layout that also holds Bignums. */
-+  if (g_promote_mode && ft == TY_INT) return TY_POLY_ARRAY;
-   return ty_array_of(ft);
- }
- /* The object Array the oa pass settled a built Array at `id` as (a
+diff --git a/src/analyze.c b/src/analyze.c
+index b0add4417d..a526cf5d97 100644
+--- a/src/analyze.c
++++ b/src/analyze.c
+@@ -65695,9 +65695,12 @@ static void an_phase_proc_returns(Compiler *c) {
+               { lv_set_type(pv, TY_POLY); changed = 1; }
+           }
+         }
+-        /* (12) a typed array local or ivar pushed a boxed value: the push's
++        /* (12) a typed array local pushed a boxed value: the push's
+            element evidence widened with the slot it reads, and the array has
+-           to hold the box (a Bignum among them is the mode's whole point) */
++           to hold the box (a Bignum among them is the mode's whole point).
++           An ivar's Array is not retyped here, after the fixpoint: the slots
++           it shares the Array with would keep the old type, and the store a
++           copy (widen_boxed_array_sources widens them together) */
+         for (int u = comp_kind_first(c, NK_CallNode); u >= 0; u = comp_kind_next(c, u)) {
+           if (nt_kind(nt, u) != NK_CallNode) continue;
+           const char *pn = nt_str(nt, u, "name");
+@@ -65727,16 +65730,6 @@ static void an_phase_proc_returns(Compiler *c) {
+             if (!pw_local_owns_array(c, recv, rn)) continue;
+             lv_set_type(lv, TY_POLY_ARRAY); changed = 1;
+           }
+-          else if (rk == NK_InstanceVariableReadNode) {
+-            const char *rn = nt_str(nt, recv, "name");
+-            int cid = rn ? comp_ivar_owner(c, recv) : -1;
+-            int iv = cid >= 0 ? comp_ivar_index(&c->classes[cid], rn) : -1;
+-            if (iv >= 0) {
+-              TyKind cur = c->classes[cid].ivar_types[iv];
+-              if (ty_is_prim_array(cur))
+-                { ivar_set_type(&c->classes[cid], iv, TY_POLY_ARRAY); changed = 1; }
+-            }
+-          }
+         }
+         /* (13) a splice into a typed array from a source that is a poly array
+            now -- an object whose #to_ary builds its array out of widened
 diff --git a/src/analyze_pass.c b/src/analyze_pass.c
 index 02a86b23ad..4e5e6d96c4 100644
 --- a/src/analyze_pass.c
@@ -216,3 +238,60 @@ index 0000000000..0b5a6827ba
 +[9, 1, 2]
 +[1, 2, 9]
 +12
+diff --git a/test/promote_ivar_push_keeps_alias.rb b/test/promote_ivar_push_keeps_alias.rb
+new file mode 100644
+index 0000000000..8ada468112
+--- /dev/null
++++ b/test/promote_ivar_push_keeps_alias.rb
+@@ -0,0 +1,37 @@
++# Under --int-overflow=promote, an instance variable that holds an Array
++# another variable or constant names too, given a push of a value that may be
++# past the word, is still that Array: it was copied into a general one as it
++# was stored, and neither saw what the other was given after.
++class Held
++  def initialize(v) = @v = v
++  def add(x) = @v << x
++  def all = @v
++end
++
++v = [0, 0]
++held = Held.new(v)
++held.add(5)
++v[0] = 9
++p held.all, v, held.all.equal?(v)
++held.add(1 << 70)
++p held.all, v
++
++class Assigned
++  attr_accessor :v
++  def add(x) = @v.push(x)
++end
++
++w = [1]
++a = Assigned.new
++a.v = w
++a.add(2)
++p w, a.v.equal?(w)
++
++class Listed
++  ALL = [1, 2]
++  def initialize = @v = ALL
++  def add(x) = @v.unshift(x)
++end
++
++Listed.new.add(3)
++p Listed::ALL
+diff --git a/test/promote_ivar_push_keeps_alias.rb.expected b/test/promote_ivar_push_keeps_alias.rb.expected
+new file mode 100644
+index 0000000000..2331d2ec43
+--- /dev/null
++++ b/test/promote_ivar_push_keeps_alias.rb.expected
+@@ -0,0 +1,8 @@
++[9, 0, 5]
++[9, 0, 5]
++true
++[9, 0, 5, 1180591620717411303424]
++[9, 0, 5, 1180591620717411303424]
++[1, 2]
++true
++[3, 1, 2]
