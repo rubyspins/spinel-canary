@@ -82,6 +82,7 @@ jobs:
           for t in $(git diff --cached --name-only -- test packages | grep '\.rb$'); do
             test -f "$t.expected" || continue
             for m in raise promote; do
+              case $m:$t in raise:test/promote_*) continue;; esac   # defined under promote alone
               if ! bin/spinel --int-overflow=$m "$t" -o ../exe > ../cc.log 2>&1; then echo "does not compile ($m): $t"; tail -5 ../cc.log; bad=1
               elif timeout 60 ../exe 2>../err | diff - "$t.expected"; then echo "passes ($m): $t"
               else echo "wrong answer ($m): $t"; head -5 ../err; bad=1; fi
