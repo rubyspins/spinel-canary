@@ -1,0 +1,120 @@
+diff --git a/lib/sp_poly_cold.c b/lib/sp_poly_cold.c
+index ac5e2a4c88..214e8b438f 100644
+--- a/lib/sp_poly_cold.c
++++ b/lib/sp_poly_cold.c
+@@ -9564,10 +9564,12 @@ sp_SymPolyHash *sp_md_deconstruct_keys(sp_MatchData *m, sp_RbVal keys) { keys =
+ 
+ /* `o[k]` on a boxed program object whose class has no `[]` (the call
+    takes this helper only when no program class defines one) and that is
+-   no Struct, whose members the read answers, and on an IO: CRuby's
+-   NoMethodError, where the read answered nil. */
++   no Struct, whose members the read answers, on an IO, and on a class or a
++   module (Array, Hash and a class with a `[]` of its own were called ahead
++   of the read): CRuby's NoMethodError, where the read answered nil. */
+ static int sp_poly_obj_no_aref(sp_RbVal v) {
+-  return (sp_poly_is_user_obj(v) && sp_poly_struct_size(v) < 0) || (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_IO);
++  return (sp_poly_is_user_obj(v) && sp_poly_struct_size(v) < 0) || (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_IO) ||
++         (v.tag == SP_TAG_CLASS && !sp_poly_root_defines("[]"));
+ }
+ static void sp_poly_obj_aref_chk(sp_RbVal v, sp_RbVal key) {
+   if (sp_poly_obj_no_aref(v)) sp_raise_nomethod(sp_nomethod_msg_args("[]", v, 1, &key));
+@@ -9587,6 +9589,7 @@ sp_RbVal sp_poly_get_sym(sp_RbVal v, sp_sym key) { v = sp_arr_res(v);
+        String's: CRuby's TypeError, where the read answered nil. */
+     if (sp_rbval_is_string(v) || v.tag == SP_TAG_SYM)
+       sp_raise_cls("TypeError", SPL("no implicit conversion of Symbol into Integer"));
++    sp_poly_obj_aref_chk(v, sp_box_sym(key));
+     return sp_box_nil();
+   }
+   switch (v.cls_id) {
+@@ -9742,7 +9745,10 @@ sp_RbVal sp_poly_get_str(sp_RbVal v, const char *key) { v = sp_arr_res(v);
+     return sp_poly_call_aref(v, sp_box_str_new(key));
+   }
+   sp_poly_index_chk(v);
+-  if (v.tag != SP_TAG_OBJ) return sp_box_nil();
++  if (v.tag != SP_TAG_OBJ) {
++    if (sp_poly_obj_no_aref(v)) sp_poly_obj_aref_chk(v, sp_box_str_new(key));
++    return sp_box_nil();
++  }
+   switch (v.cls_id) {
+     case SP_BUILTIN_CURRY: {
+       SP_GC_ROOT_RBVAL(v);
+diff --git a/test/class_value_index_no_method.rb b/test/class_value_index_no_method.rb
+new file mode 100644
+index 0000000000..929c69f275
+--- /dev/null
++++ b/test/class_value_index_no_method.rb
+@@ -0,0 +1,32 @@
++# A class or a module that has no `[]`, held in a value whose class is known
++# only at run time, raises NoMethodError for `x[k]`. It read nil.
++class Plain; end
++Pair = Struct.new(:a, :b)
++
++def try
++  p yield
++rescue NoMethodError => e
++  puts e.message
++  p e.name, e.args
++end
++
++[String, Comparable, Plain, [7, 8]].each do |x|
++  try { x[0] }
++  try { x["k"] } unless x.is_a?(Array)
++end
++s = [String, 1][ARGV.size]
++try { s[nil] }
++try { s[:a] }
++try { s&.[](0) }
++try { s.send(:[], 0) }
++
++# the ones that have it
++h = [Hash, 1][ARGV.size]
++try { h[[[1, 2]]] }
++a = [Array, 1][ARGV.size]
++try { a[1] }
++try { a["x"] }
++q = [Pair, 1][ARGV.size]
++try { q[3].a }
++d = [Dir, 1][ARGV.size]
++try { d["no-such-file*"] }
+diff --git a/test/class_value_index_no_method.rb.expected b/test/class_value_index_no_method.rb.expected
+new file mode 100644
+index 0000000000..5b3fc8ff6c
+--- /dev/null
++++ b/test/class_value_index_no_method.rb.expected
+@@ -0,0 +1,36 @@
++undefined method '[]' for class String
++:[]
++[0]
++undefined method '[]' for class String
++:[]
++["k"]
++undefined method '[]' for module Comparable
++:[]
++[0]
++undefined method '[]' for module Comparable
++:[]
++["k"]
++undefined method '[]' for class Plain
++:[]
++[0]
++undefined method '[]' for class Plain
++:[]
++["k"]
++7
++undefined method '[]' for class String
++:[]
++[nil]
++undefined method '[]' for class String
++:[]
++[:a]
++undefined method '[]' for class String
++:[]
++[0]
++undefined method '[]' for class String
++:[]
++[0]
++{1 => 2}
++[1]
++["x"]
++3
++[]
