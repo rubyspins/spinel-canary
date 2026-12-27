@@ -1,0 +1,218 @@
+diff --git a/docs/int-overflow.md b/docs/int-overflow.md
+index 5a64a09923..3e53fb47a1 100644
+--- a/docs/int-overflow.md
++++ b/docs/int-overflow.md
+@@ -63,10 +63,14 @@ silently truncate a value the program genuinely needed. It is the fastest mode
+ 
+ ### `promote`
+ 
+-`promote` makes integers behave like CRuby's: a result that exceeds 64 bits
+-becomes a bigint instead of overflowing. Small values stay unboxed machine
+-integers (like CRuby's fixnum), and only the ones that actually overflow pay the
+-bigint cost, so it is more practical than widening everything.
++`promote` makes integers behave like CRuby's: a result outside the target's
++machine integer range becomes a bigint instead of overflowing. Small values stay
++unboxed machine integers (like CRuby's fixnum), and only the ones that actually
++overflow pay the bigint cost, so it is more practical than widening everything.
++
++An Array of small integers that is given a bigint is built to hold both. One
++from `Array.new(size, integer)` always is, so its elements take twice the memory
++of the other modes'.
+ 
+ `promote` is **experimental**: most integer code works, but coverage is not yet
+ complete (some overflow paths through method arguments, closures, and certain
+diff --git a/src/analyze_infer.c b/src/analyze_infer.c
+index eb8d445f0b..68f712364e 100644
+--- a/src/analyze_infer.c
++++ b/src/analyze_infer.c
+@@ -7590,6 +7590,9 @@ static int infer_new_block(Compiler *c, int id) {
+ }
+ static TyKind infer_array_new_fill(Compiler *c, int fill) {
+   TyKind ft = infer_type(c, fill);
++  /* A machine-word fill does not constrain later Integer stores to that
++     word in promote mode. Use the layout that also holds Bignums. */
++  if (g_promote_mode && ft == TY_INT) return TY_POLY_ARRAY;
+   return ty_array_of(ft);
+ }
+ /* The object Array the oa pass settled a built Array at `id` as (a
+diff --git a/src/analyze_pass.c b/src/analyze_pass.c
+index 02a86b23ad..4e5e6d96c4 100644
+--- a/src/analyze_pass.c
++++ b/src/analyze_pass.c
+@@ -7385,6 +7385,9 @@ static void bx_resolve_for(Compiler *c, BoxedSt *bx, int recv) {
+ static int boxed_store_of(Compiler *c, int v, int *fit) {
+   if (g_infer_optimistic) return BOXED_STORE_NONE;
+   int k = value_kind(c, v);
++  /* (under promote a boxed Integer may be one past the word, which an
++     Array of Integers has no room for) */
++  if (g_promote_mode && k >= 0 && (k & VK_BASE_MASK) == TY_INT && infer_type(c, v) == TY_POLY) return BOXED_STORE_NUMERIC;
+   if (k >= 0 && (k & VK_BASE_MASK) != VK_EMPTY) { *fit = k; return BOXED_STORE_KIND; }
+   if (k == VK_UNSETTLED) return BOXED_STORE_NONE;
+   return BOXED_STORE_ANY;
+diff --git a/src/codegen_call_ctor.c b/src/codegen_call_ctor.c
+index f5eb80fb31..733aebf697 100644
+--- a/src/codegen_call_ctor.c
++++ b/src/codegen_call_ctor.c
+@@ -6127,10 +6127,17 @@ static int emit_array_new_fill(Compiler *c, int id, const int *argv, int an_eff,
+   int fh = array_fill_boxes_handle(c, id, argv[1]);
+   /* an Integer or Float fill value that can be nil is held as its oint */
+   int fo = is_numeric_literal_tag(k) && *nil_store_sfx(c, k, argv[1]);
++  /* (into the general Array it is that oint boxed, a nil as nil) */
++  TyKind fbt = repr_as_ty(c, argv[1]);
++  int fbo = !fh && ar.elem == TY_POLY && oint_kind(fbt) && repr_of(c, argv[1]).kind != RK_BOXED && repr_has_opt(c, argv[1]);
+   int fill_str_h = !fh && !fo && ar.elem == TY_STRING && sp_streq(k, "Str");
+   Buf vb; memset(&vb, 0, sizeof vb);
+   if (fh) emit_boxed(c, argv[1], &vb);
+   else if (fo) emit_oint_expr(c, argv[1], ty_array_elem(at), &vb);
++  else if (fbo) {
++    buf_puts(&vb, fbt == TY_FLOAT ? "sp_box_ofloat(" : "sp_box_oint(");
++    emit_oint_expr(c, argv[1], fbt, &vb); buf_puts(&vb, ")");
++  }
+   else if (fill_str_h) emit_strbuf_handle_of(c, argv[1], &vb);
+   else vb = expr_buf(c, argv[1]);
+   emit_indent(g_pre, g_indent);
+@@ -6148,7 +6155,7 @@ static int emit_array_new_fill(Compiler *c, int id, const int *argv, int an_eff,
+       buf_puts(g_pre, "sp_box_poly_array(sp_PolyArray_new())");
+     else if (fvt == TY_UNKNOWN && fvk == NK_HashNode && fv_en == 0)
+       buf_puts(g_pre, "sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH)");
+-    else if (fvtr.kind != RK_BOXED && !fh) emit_boxed_text(c, fvt, vb.p ? vb.p : "sp_box_nil()", g_pre);
++    else if (fvtr.kind != RK_BOXED && !fh && !fbo) emit_boxed_text(c, fvt, vb.p ? vb.p : "sp_box_nil()", g_pre);
+     else buf_puts(g_pre, vb.p ? vb.p : "sp_box_nil()");
+   }
+   /* a nil fills the new array with nils (sp_IntArray_new_nil) */
+diff --git a/test/promote_array_new_fill.rb b/test/promote_array_new_fill.rb
+new file mode 100644
+index 0000000000..12be08ee6a
+--- /dev/null
++++ b/test/promote_array_new_fill.rb
+@@ -0,0 +1,25 @@
++# spinel: wasm
++# spinel: wasm-int-overflow: promote
++
++class Slots
++  def initialize(size)
++    @values = Array.new(size, 0)
++  end
++
++  def store(index, value)
++    @values[index] = value
++  end
++
++  def fetch(index)
++    @values[index]
++  end
++end
++
++def wider(value)
++  value << 70
++end
++
++slots = Slots.new(2)
++slots.store(0, wider(1))
++puts slots.fetch(0)
++puts slots.fetch(1)
+diff --git a/test/promote_array_new_fill.rb.expected b/test/promote_array_new_fill.rb.expected
+new file mode 100644
+index 0000000000..0fa41ee0ae
+--- /dev/null
++++ b/test/promote_array_new_fill.rb.expected
+@@ -0,0 +1,2 @@
++1180591620717411303424
++0
+diff --git a/test/promote_int_array_wide_store.rb b/test/promote_int_array_wide_store.rb
+new file mode 100644
+index 0000000000..b923e6ebbc
+--- /dev/null
++++ b/test/promote_int_array_wide_store.rb
+@@ -0,0 +1,61 @@
++# Under --int-overflow=promote, an Integer past the word stored into an Array
++# built of small Integers is kept, whichever way the Array is built and the
++# value stored, and every other name of the Array sees it. Each store raised
++# TypeError, "cannot store Integer into an Array[Integer]".
++def wide(v) = v << 70
++
++class Slots
++  def initialize(kind)
++    @v = case kind
++         when 0 then [0, 0]
++         when 1 then [0] * 2
++         when 2 then Array.new(2, 0)
++         else Array.new(2) { 0 }
++         end
++  end
++
++  def []=(i, x)
++    @v[i] = x
++  end
++
++  def all = @v
++end
++
++4.times do |kind|
++  s = Slots.new(kind)
++  seen = s.all
++  s[1] = 5
++  s[0] = wide(1)
++  p s.all, seen.equal?(s.all), seen.sum
++end
++
++a = [0, 0]
++b = a
++a[0] = wide(1)
++b[1] = 3
++p a, b
++
++c = Array.new(3, 0)
++c.fill(wide(-1))
++p c
++
++d = [1, 2]
++d.map! { |x| wide(x) }
++p d, d.max
++
++e = Array.new(2) { [0, 0] }
++e[1][0] = wide(3)
++p e, e.flatten.sum
++
++# a fill that may be nil
++pick = ->(q) { q ? 1 : nil }
++g = Array.new(2, pick.call(false))
++g[1] = wide(1)
++h = Array.new(2, pick.call(true))
++h[1] = wide(1)
++p g, h
++
++# one given small Integers alone stays as it was
++f = [3, 1, 2]
++f[0] = 9
++p f, f.sort, f.sum
+diff --git a/test/promote_int_array_wide_store.rb.expected b/test/promote_int_array_wide_store.rb.expected
+new file mode 100644
+index 0000000000..0b5a6827ba
+--- /dev/null
++++ b/test/promote_int_array_wide_store.rb.expected
+@@ -0,0 +1,24 @@
++[1180591620717411303424, 5]
++true
++1180591620717411303429
++[1180591620717411303424, 5]
++true
++1180591620717411303429
++[1180591620717411303424, 5]
++true
++1180591620717411303429
++[1180591620717411303424, 5]
++true
++1180591620717411303429
++[1180591620717411303424, 3]
++[1180591620717411303424, 3]
++[-1180591620717411303424, -1180591620717411303424, -1180591620717411303424]
++[1180591620717411303424, 2361183241434822606848]
++2361183241434822606848
++[[0, 0], [3541774862152233910272, 0]]
++3541774862152233910272
++[nil, 1180591620717411303424]
++[1, 1180591620717411303424]
++[9, 1, 2]
++[1, 2, 9]
++12
