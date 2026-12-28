@@ -1,0 +1,6 @@
+# What reek found when spin-lint was added. Written by spin-lint --todo: fix and remove, don't add.
+detectors:
+  NestedIterators:
+    exclude:
+    - Canary#self.collect
+    - Canary#self.exercise
