@@ -25,7 +25,8 @@ ok = fixes.map do |fix|
   listed = counts.sum(&:first)
   whole = counts.map(&:last).uniq
   problems << "the slices list #{listed} tests of #{whole.join(' or ')}" unless whole == [listed]
-  ran = logs.values.join.scan(/^Tests: (\d+) pass, (\d+) fail, (\d+) error/).map { |row| row.map(&:to_i) }.transpose.map(&:sum)
+  ran = logs.reject { |leg, _| leg.start_with?("promote-") }.values.join.scan(/^Tests: (\d+) pass, (\d+) fail, (\d+) error/).map { |row| row.map(&:to_i) }.transpose.map(&:sum)
+  promote = logs.select { |leg, _| leg.start_with?("promote-") }.values.join.scan(/^Tests: (\d+) pass, (\d+) fail, (\d+) error/).map { |row| row.map(&:to_i) }.transpose.map(&:sum)
   spec = logs.values.join.scan(/^rubyspec-gate\[\S+\]: all (\d+) expected/).flatten.sum(&:to_i)
 
   dir = File.join(root, "#{fix}--rest")
@@ -39,7 +40,7 @@ ok = fixes.map do |fix|
   end
 
   puts "## #{fix}: #{problems.empty? ? 'ALL GREEN' : 'RED'}", ""
-  puts "Tests: #{ran.join(' / ')} pass / fail / error, of #{listed} listed; ruby/spec: #{spec} examples pass", ""
+  puts "Tests: #{ran.join(' / ')} pass / fail / error, of #{listed} listed; ruby/spec: #{spec} examples pass", "Tests under promote: #{promote.join(' / ')} pass / fail / error", ""
   problems.each { |problem| puts "- #{problem}" }
   failing = logs.flat_map do |leg, log|
     log.lines.grep(/^FAIL|^ERR|: FAIL\b|regression\(s\)|\tFAIL\t|\*\*\*.*Error|coverage lost|gate-legs has changed/).map { |line| "#{leg}: #{line.strip}" }

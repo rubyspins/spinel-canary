@@ -4,13 +4,14 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1227-6]
+    branches: [ci/fork-gates-1228-1]
 permissions:
   contents: read
 env:
   CC: clang
   TEST_SHARDS: 3
   SPEC_SHARDS: 4
+  PROMOTE_SHARDS: 4
   LEGS: gate-test gate-bench gate-optcarrot gate-rubyboy gate-compile-time gate-pkg-ondemand gate-props gate-method-table gate-mcu-defines
 jobs:
   gate:
@@ -22,10 +23,9 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - promote-arrays@afed7d92c042e9ba475944a05e1b82b3a4763e2b
-          - class-index@afed7d92c042e9ba475944a05e1b82b3a4763e2b
-          - unmodified@afed7d92c042e9ba475944a05e1b82b3a4763e2b
-        leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest]
+          - promote-arrays@82df19603efd936e8d1dfa2d4b9fee91639f935d
+          - unmodified@82df19603efd936e8d1dfa2d4b9fee91639f935d
+        leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest, promote-1, promote-2, promote-3, promote-4]
     env:
       FIXAT: ${{ matrix.fix }}
       LEG: ${{ matrix.leg }}
@@ -124,6 +124,12 @@ jobs:
             spec-*)
               echo "coverage: rubyspec ${LEG#spec-}/$SPEC_SHARDS"
               make -k -j"$(nproc)" gate-rubyspec RUBYSPEC_SHARD=${LEG#spec-}/$SPEC_SHARDS;;
+            promote-*)
+              # the whole corpus in the other overflow mode, as matz/spinel's own CI runs it
+              shard=${LEG#promote-}/$PROMOTE_SHARDS
+              make -s test-list LIST=run TEST_SHARD=$shard SPINEL_INT_OVERFLOW=promote > ../own.txt
+              echo "promote coverage: $shard $(wc -l < ../own.txt)"
+              make -k -j"$(nproc)" test-corpus OPT=-O0 SPINEL_INT_OVERFLOW=promote TEST_SHARD=$shard;;
             props) make -k -j"$(nproc)" gate-props;;
             rest)
               rc=0
