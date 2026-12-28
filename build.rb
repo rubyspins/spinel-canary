@@ -8,6 +8,7 @@ module Canary
     list = [[snapshot.fetch("repository", "rubyspins/spinel"), snapshot.fetch("fork")]]
     list << ["matz/spinel", upstream] if upstream
     raise "invalid SHA" unless list.all? { |_, sha| SHA.match?(sha) }
+
     list
   end
 
@@ -27,13 +28,15 @@ module Canary
 
   def self.verify(root, sha)
     raise "unexpected checkout" unless SHA.match?(sha) && capture("git", "-C", root, "rev-parse", "HEAD") == sha
+
     version = capture(File.join(root, "bin/spinel"), "--version")
-    raise "unexpected compiler: #{version}" unless version.include?(sha[0,8])
+    raise "unexpected compiler: #{version}" unless version.include?(sha[0, 8])
+
     puts version
   end
 
   def self.build(snapshot, lane)
-    result = {"status"=>"infrastructure", "command"=>"prepare compiler"}
+    result = { "status" => "infrastructure", "command" => "prepare compiler" }
     begin
       sha = result["sha"] = prepare(snapshot, lane)
       # Keep a shallow repository so downstream revision checks work after extraction.
@@ -50,7 +53,7 @@ module Canary
       capture("tar", "-czf", "compiler.tgz", "spinel")
       result["status"] = "pass"
     rescue Conflict => e
-      result.update("status"=>"conflict", "error"=>e.message)
+      result.update("status" => "conflict", "error" => e.message)
     rescue StandardError => e
       result["error"] = e.message
     ensure

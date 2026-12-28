@@ -6,11 +6,11 @@ module Canary
   def self.plan
     gems = JSON.parse(ENV.fetch("GEMS", "").then { |text| text.empty? ? "{}" : text })
     snapshot = snapshot(spinel: ENV.fetch("SPINEL", "edge"), upstream: ENV.fetch("UPSTREAM", ""),
-                        channel: ENV.fetch("CHANNEL", "edge"), gems: gems)
+      channel: ENV.fetch("CHANNEL", "edge"), gems:)
     puts "Testing #{snapshot}"
     builds, checks = jobs(snapshot, [LANE])
     File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |file|
-      {snapshot:, builds:, checks:}.each { |key, value| file.puts "#{key}=#{JSON.generate(value)}" }
+      { snapshot:, builds:, checks: }.each { |key, value| file.puts "#{key}=#{JSON.generate(value)}" }
     end
   end
 
