@@ -1,5 +1,5 @@
 diff --git a/src/analyze_pass.c b/src/analyze_pass.c
-index 4e5e6d96c4..87c4a3125a 100644
+index 4e5e6d96c4..f55d423c9a 100644
 --- a/src/analyze_pass.c
 +++ b/src/analyze_pass.c
 @@ -34,7 +34,9 @@ static int boxed_store_widens(int how, int fit, TyKind arr) {
@@ -23,26 +23,50 @@ index 4e5e6d96c4..87c4a3125a 100644
    if (k >= 0 && (k & VK_BASE_MASK) != VK_EMPTY) { *fit = k; return BOXED_STORE_KIND; }
    if (k == VK_UNSETTLED) return BOXED_STORE_NONE;
    return BOXED_STORE_ANY;
-@@ -9478,8 +9477,123 @@ static int iwcu_param_boxed_idx_store(Compiler *c, Scope *lsc, LocalVar *lv, Iwc
+@@ -9478,8 +9477,154 @@ static int iwcu_param_boxed_idx_store(Compiler *c, Scope *lsc, LocalVar *lv, Iwc
    return changed;
  }
  
++static const struct MethodLeavesEntry *comp_method_leaves_entry(Compiler *c, int mi);
 +static int layout_source_arg(Compiler *c, Scope *m, const int *argv, const ArgLayout *L, int i);
-+/* The parameters and instance variables a walk back from an argument has
-+   asked, each once (sc or cls, and the name). */
-+typedef struct { struct { int sc, cls; const char *name; } at[64]; int n; } HashDeclWalk;
++/* A walk back from a Hash to where it may come from, for a Hash of a
++   declared kind, which no store widens: the values still to read, and each
++   variable (of scope sc or class cls) and method (nameless) already read,
++   once each, so that a cycle or a recursive method ends it. */
++typedef struct {
++  struct HashDeclSlot { int sc, cls; const char *name; } *at;
++  int n, cap;
++  int *todo, ntodo, ctodo;
++} HashDeclWalk;
 +static int hash_decl_enter(HashDeclWalk *w, int sc, int cls, const char *name) {
 +  for (int i = 0; i < w->n; i++)
-+    if (w->at[i].sc == sc && w->at[i].cls == cls && sp_streq(w->at[i].name, name)) return 0;
-+  if (w->n == (int)(sizeof w->at / sizeof *w->at)) return 0;
-+  w->at[w->n].sc = sc; w->at[w->n].cls = cls; w->at[w->n++].name = name;
++    if (w->at[i].sc == sc && w->at[i].cls == cls &&
++        (name && w->at[i].name ? sp_streq(w->at[i].name, name) : name == w->at[i].name)) return 0;
++  SP_VEC_ENSURE(w->at, w->cap, w->n + 1, 16);
++  w->at[w->n++] = (struct HashDeclSlot){ sc, cls, name };
 +  return 1;
 +}
-+static int hash_declared(Compiler *c, int a, HashDeclWalk *w, int depth);
++static int hash_decl_push(const VpLeaf *leaf, void *ud) {
++  HashDeclWalk *w = ud;
++  if (leaf->kind == VPK_NIL || leaf->kind == VPK_GAVE_UP || leaf->node < 0) return 0;
++  SP_VEC_ENSURE(w->todo, w->ctodo, w->ntodo + 1, 16);
++  w->todo[w->ntodo++] = leaf->node;
++  return 0;
++}
++/* ...each value `v` may be (an arm of a conditional) is to be read */
++static void hash_decl_add(Compiler *c, HashDeclWalk *w, int v) {
++  if (v >= 0) for_each_value_position(c->nt, v, VPS_ALL, hash_decl_push, w);
++}
 +static int hash_kept_kind(TyKind t) { return ty_is_hash(t) && t != TY_POLY_POLY_HASH; }
-+/* ...an instance variable of class cls: declared, or written such a Hash,
-+   by an assignment or through its writer */
-+static int ivar_hash_declared(Compiler *c, int cls, const char *nm, HashDeclWalk *w, int depth) {
++static int is_plain_or_cond_write(NodeKind k) {
++  return k == NK_LocalVariableWriteNode || k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode ||
++         k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableOrWriteNode ||
++         k == NK_InstanceVariableAndWriteNode;
++}
++/* Is instance variable `nm` of class cls declared such a Hash? If not, what
++   is written to it, by an assignment or through its attr_writer, is to be
++   read. (A setter the program defines assigns it in its body.) */
++static int ivar_hash_declared(Compiler *c, int cls, const char *nm, HashDeclWalk *w) {
 +  const NodeTable *nt = c->nt;
 +  if (!nm || cls < 0 || !hash_decl_enter(w, -1, cls, nm)) return 0;
 +  for (int k = 0; k < c->nclasses; k++) {
@@ -55,12 +79,11 @@ index 4e5e6d96c4..87c4a3125a 100644
 +  unsigned h = vk_name_hash(nm);
 +  for (int i = vk_index_first(vk_writes.v, vk_writes.n, h); i < vk_writes.n && vk_writes.v[i].h == h; i++) {
 +    int n = vk_writes.v[i].node;
-+    if (vk_writes.v[i].vkind != 2 || nt_kind(nt, n) != NK_InstanceVariableWriteNode ||
++    if (vk_writes.v[i].vkind != 2 || !is_plain_or_cond_write(nt_kind(nt, n)) ||
 +        !sp_streq(nt_str(nt, n, "name"), nm)) continue;
 +    Scope *ws = comp_scope_of(c, n);
 +    int wc = ws && ws->class_id >= 0 ? ws->class_id : c->toplevel_class;
-+    if ((ivar_class_line(c, cls, wc) || ivar_class_line(c, wc, cls)) &&
-+        hash_declared(c, nt_ref(nt, n, "value"), w, depth + 1)) return 1;
++    if (ivar_class_line(c, cls, wc) || ivar_class_line(c, wc, cls)) hash_decl_add(c, w, nt_ref(nt, n, "value"));
 +  }
 +  char setter[256];
 +  snprintf(setter, sizeof setter, "%s=", nm + 1);
@@ -68,23 +91,25 @@ index 4e5e6d96c4..87c4a3125a 100644
 +    int recv = nt_ref(nt, id, "receiver"), an = 0;
 +    const int *av = nt_call_args(nt, id, &an);
 +    TyKind rt = recv >= 0 ? infer_type(c, recv) : TY_UNKNOWN;
-+    int k = ty_is_object(rt) ? ty_object_class(rt) : -1;
-+    if (an == 1 && (k < 0 || ivar_class_line(c, cls, k) || ivar_class_line(c, k, cls)) &&
-+        hash_declared(c, av[0], w, depth + 1)) return 1;
++    int k = ty_is_object(rt) ? ty_object_class(rt) : cls;
++    MethodLookup ml = { .def_class = -1 };
++    if (an == 1 && (ivar_class_line(c, cls, k) || ivar_class_line(c, k, cls)) &&
++        call_attr_target(c, id, k, nm + 1, CT_WRITER, &ml)) hash_decl_add(c, w, av[0]);
 +  }
 +  return 0;
 +}
-+/* ...parameter `nm` of `m`: declared, or handed such a Hash by a call */
-+static int param_hash_declared(Compiler *c, Scope *m, const char *nm, HashDeclWalk *w, int depth) {
++/* Is parameter `nm` of `m` declared such a Hash? If not, what each call
++   hands it, or its default, is to be read. */
++static int param_hash_declared(Compiler *c, Scope *m, const char *nm, HashDeclWalk *w) {
 +  const NodeTable *nt = c->nt;
-+  int mi = (int)(m - c->scopes), pi = -1, n = 0, found = 0;
++  int mi = (int)(m - c->scopes), pi = -1, n = 0;
 +  LocalVar *lv = scope_local(m, nm);
 +  if (lv && lv->rbs_seeded) return hash_kept_kind(lv->type);
 +  if (!hash_decl_enter(w, mi, -1, nm)) return 0;
 +  for (int i = 0; i < m->nparams && pi < 0; i++)
 +    if (m->pnames[i] && sp_streq(m->pnames[i], nm)) pi = i;
 +  const int *ids = pi >= 0 ? vk_call_candidates(c, mi, &n) : NULL;
-+  for (int i = 0; i < n && !found; i++) {
++  for (int i = 0; i < n; i++) {
 +    if (nt_kind(nt, ids[i]) != NK_CallNode || backprop_call_target(c, ids[i]) != mi) continue;
 +    int an = 0;
 +    const int *av = nt_call_args(nt, ids[i], &an);
@@ -92,41 +117,39 @@ index 4e5e6d96c4..87c4a3125a 100644
 +    ArgLayout L;
 +    arg_layout_untyped(c, m, av, kwh >= 0 ? an - 1 : an, kwh, &L);
 +    int a = layout_source_arg(c, m, av, &L, pi);
++    if (a < 0 && pi < L.n && L.from[pi] == ARG_DEFAULT) a = m->pdefault[pi];
 +    arg_layout_free(&L);
-+    found = a >= 0 && hash_declared(c, a, w, depth + 1);
++    hash_decl_add(c, w, a);
 +  }
-+  return found;
++  return 0;
 +}
-+/* Can the value `a` be a Hash of a declared kind, which no store widens? A
-+   read is followed to what its variable is written or bound, and a call to
-+   the instance variable its reader reads or to what its method answers. */
-+static int hash_declared(Compiler *c, int a, HashDeclWalk *w, int depth) {
++/* Is the value `a` declared such a Hash? If not, what it reads is to be
++   read: a variable's writes, or the instance variable a reader answers, or
++   what a method does. */
++static int hash_declared(Compiler *c, int a, HashDeclWalk *w) {
 +  const NodeTable *nt = c->nt;
-+  a = value_node_or_self(nt, a);
-+  if (a < 0 || depth > 16) return 0;
 +  NodeKind k = nt_kind(nt, a);
 +  const char *nm = nt_str(nt, a, "name");
 +  Scope *sc = comp_scope_of(c, a);
 +  int own = sc && sc->class_id >= 0 ? sc->class_id : c->toplevel_class;
 +  if (!nm) return 0;
-+  if (k == NK_InstanceVariableReadNode) return ivar_hash_declared(c, own, nm, w, depth);
++  if (k == NK_InstanceVariableReadNode) return ivar_hash_declared(c, own, nm, w);
 +  if (k == NK_LocalVariableReadNode && sc) {
 +    LocalVar *lv = scope_local(sc, nm);
 +    if (!lv || lv->is_block_param) return 0;
-+    if (lv->is_param) return param_hash_declared(c, sc, nm, w, depth);
 +    int si = (int)(sc - c->scopes);
-+    if (!hash_decl_enter(w, si, -1, nm)) return 0;
++    if (lv->is_param ? param_hash_declared(c, sc, nm, w) : !hash_decl_enter(w, si, -1, nm)) return lv->is_param;
 +    for (int n = comp_lvw_first_sc(c, si, nm); n >= 0; n = comp_lvw_next_sc(c, n))
-+      if (nt_kind(nt, n) == NK_LocalVariableWriteNode && comp_scope_of(c, n) == sc &&
-+          sp_streq(nt_str(nt, n, "name"), nm) && hash_declared(c, nt_ref(nt, n, "value"), w, depth + 1)) return 1;
++      if (is_plain_or_cond_write(nt_kind(nt, n)) && comp_scope_of(c, n) == sc && sp_streq(nt_str(nt, n, "name"), nm))
++        hash_decl_add(c, w, nt_ref(nt, n, "value"));
 +    return 0;
 +  }
 +  if (k != NK_CallNode) return 0;
 +  int mi = backprop_call_target(c, a);
 +  if (mi >= 0) {
 +    if (c->scopes[mi].ret_rbs_seeded) return hash_kept_kind(c->scopes[mi].ret);
-+    int lv[16], n = method_value_leaves(c, mi, lv, 16);
-+    for (int i = 0; i < n; i++) if (hash_declared(c, lv[i], w, depth + 1)) return 1;
++    const struct MethodLeavesEntry *e = hash_decl_enter(w, mi, -1, NULL) ? comp_method_leaves_entry(c, mi) : NULL;
++    for (int i = 0; e && i < e->n; i++) hash_decl_add(c, w, e->leaves[i]);
 +    return 0;
 +  }
 +  int recv = nt_ref(nt, a, "receiver");
@@ -134,7 +157,15 @@ index 4e5e6d96c4..87c4a3125a 100644
 +  int cls = recv < 0 ? own : ty_is_object(rt) ? ty_object_class(rt) : -1;
 +  MethodLookup ml = { .def_class = -1 };
 +  if (cls < 0 || !call_attr_target(c, a, cls, nm, 0, &ml)) return 0;
-+  return ivar_hash_declared(c, cls, ivar_name_of(nm), w, depth);
++  return ivar_hash_declared(c, cls, ivar_name_of(nm), w);
++}
++/* Can the Hash parameter `nm` of `m` holds be one of a declared kind? */
++static int param_may_hold_declared_hash(Compiler *c, Scope *m, const char *nm) {
++  HashDeclWalk w = { 0 };
++  int found = param_hash_declared(c, m, nm, &w);
++  while (!found && w.ntodo > 0) found = hash_declared(c, w.todo[--w.ntodo], &w);
++  free(w.at); free(w.todo);
++  return found;
 +}
 +/* May the boxed value `v` be an Integer, for a Hash side of Integers? (One
 +   not typed yet may.) */
@@ -148,7 +179,7 @@ index 4e5e6d96c4..87c4a3125a 100644
    TyKind kt = st->kt, vt = st->vt;
    TyKind hkt = kt, hvt = vt;
    if (kt == TY_POLY && !st->is_merge) {
-@@ -9498,6 +9612,11 @@ static int iwcu_param_hash_store(Compiler *c, LocalVar *lv, const IwcuStore *st)
+@@ -9498,6 +9643,11 @@ static int iwcu_param_hash_store(Compiler *c, LocalVar *lv, const IwcuStore *st)
      TyKind sv = vt == TY_POLY ? ty_hash_val(lv->type) : hvt;
      if (fold_evidence(&own, 0, 0, sk, sv) && own == lv->type) {
        if (pivs_hold_box_store(c)) return 0;
@@ -156,11 +187,11 @@ index 4e5e6d96c4..87c4a3125a 100644
 +         be. A declared Hash of Integers, which nothing widens, takes each
 +         that fits, and the store raises for one that does not) */
 +      if (g_promote_mode && !lv->push_widened && (kt != TY_POLY || boxed_may_be_word(c, st->knode, sk)) &&
-+          (vt != TY_POLY || boxed_may_be_word(c, st->vnode, sv)) && param_hash_declared(c, lsc, lv->name, &(HashDeclWalk){ .n = 0 }, 0)) return 0;
++          (vt != TY_POLY || boxed_may_be_word(c, st->vnode, sv)) && param_may_hold_declared_hash(c, lsc, lv->name)) return 0;
        if (!lv->push_widened) pivs_box_store_widened(c);
      }
    }
-@@ -9541,7 +9660,7 @@ static int iwcu_param_store(Compiler *c, int id, Scope *lsc, LocalVar *lv, IwcuS
+@@ -9541,7 +9691,7 @@ static int iwcu_param_store(Compiler *c, int id, Scope *lsc, LocalVar *lv, IwcuS
    if (st->is_idx_write && !st->is_push) {
      if (lv->type == TY_POLY) return changed | iwcu_param_boxed_idx_store(c, lsc, lv, st);
      if (!st->is_splice && ty_is_hash(lv->type) && lv->type != TY_POLY_POLY_HASH)
@@ -171,10 +202,10 @@ index 4e5e6d96c4..87c4a3125a 100644
    if (st->is_push && !st->concat_scalar && (lv->type == TY_UNKNOWN || ty_is_array(lv->type))) {
 diff --git a/test/promote_declared_hash_store.rb b/test/promote_declared_hash_store.rb
 new file mode 100644
-index 0000000000..00b566e546
+index 0000000000..f1c3de14fc
 --- /dev/null
 +++ b/test/promote_declared_hash_store.rb
-@@ -0,0 +1,100 @@
+@@ -0,0 +1,143 @@
 +# Under --int-overflow=promote an Integer read from a general Array is boxed,
 +# as it may be past the machine word. Storing one through a parameter whose
 +# caller hands it a Hash declared Hash[Integer, Integer] refused the program:
@@ -275,14 +306,59 @@ index 0000000000..00b566e546
 +  end
 +end
 +p Mixed.new.run(c)
++
++# The declared Hash is found through a default, an arm of a conditional and
++# any number of locals; a method that answers its own calls is read once.
++class Ways
++  # @rbs @a: Hash[Integer, Integer]
++  # @rbs @b: Hash[Integer, Integer]
++  # @rbs @c: Hash[Integer, Integer]
++
++  def initialize
++    @a = {0 => 0}
++    @b = {0 => 0}
++    @c = {0 => 0}
++  end
++
++  def default(ctx, h = @a) = h[1] = ctx.resid[0]
++  def arm(h, ctx) = h[1] = ctx.resid[1]
++  def local(h, ctx) = h[1] = ctx.resid[2]
++
++  def run(ctx)
++    default(ctx)
++    arm(ctx.resid.size > 5 ? {5 => 5} : @b, ctx)
++    h1 = @c
++    h2 = h1; h3 = h2; h4 = h3; h5 = h4; h6 = h5; h7 = h6; h8 = h7; h9 = h8
++    h10 = h9; h11 = h10; h12 = h11; h13 = h12; h14 = h13; h15 = h14; h16 = h15
++    h17 = h16; h18 = h17
++    local(h18, ctx)
++    [@a, @b, @c]
++  end
++end
++p Ways.new.run(c)
++
++def make(n)
++  return {0 => 0} if n <= 0
++  case n % 4
++  when 0 then make(n - 1)
++  when 1 then make(n - 1)
++  when 2 then make(n - 1)
++  else make(n - 1)
++  end
++end
++m = make(3)
++put(m, 1 << 70)
++p m
 diff --git a/test/promote_declared_hash_store.rb.expected b/test/promote_declared_hash_store.rb.expected
 new file mode 100644
-index 0000000000..ab80a46c1c
+index 0000000000..19847b14dc
 --- /dev/null
 +++ b/test/promote_declared_hash_store.rb.expected
-@@ -0,0 +1,5 @@
+@@ -0,0 +1,7 @@
 +[{0 => 3, 1 => 4, 2 => 5}, {0 => 0, 3 => 0, 4 => 1, 5 => 2}, {0 => 0, 3 => 3, 4 => 4, 5 => 5}]
 +{0 => 1180591620717411303424}
 +[1180591620717411303424]
 +{"a" => 1180591620717411303424}
 +{0 => 1, 1 => 3, 2 => :sym}
++[{0 => 0, 1 => 3}, {0 => 0, 1 => 4}, {0 => 0, 1 => 5}]
++{0 => 1180591620717411303424}
