@@ -1,0 +1,45 @@
+diff --git a/packages/rexml/rexml/document.rb b/packages/rexml/rexml/document.rb
+index 09d256d0..9ab0baf9 100644
+--- a/packages/rexml/rexml/document.rb
++++ b/packages/rexml/rexml/document.rb
+@@ -1894,7 +1894,9 @@ module REXML
+           uri = prefix.nil? ? nil : @namespaces[prefix]
+           key = (uri.nil? ? "N" : "S#{uri}") + "\u0000" + local_part
+           existing_prefix = expanded_names[key]
+-          unless existing_prefix.nil?
++          # An attribute without a prefix is in no namespace, so one whose
++          # prefix is declared later in the same tag does not clash with it.
++          unless existing_prefix.nil? || existing_prefix.empty?
+             raise error("Namespace conflict in adding attribute \"#{local_part}\": Prefix \"#{existing_prefix}\" = \"#{uri}\" and prefix \"#{prefix}\" = \"#{uri}\"")
+           end
+           expanded_names[key] = prefix.nil? ? "" : prefix
+diff --git a/packages/rexml/test/rexml_namespaces.rb b/packages/rexml/test/rexml_namespaces.rb
+index 9758c78e..84141b61 100644
+--- a/packages/rexml/test/rexml_namespaces.rb
++++ b/packages/rexml/test/rexml_namespaces.rb
+@@ -13,3 +13,14 @@ p r2.elements.to_a("a/*").size
+ d = REXML::Document.new("<r><a/></r>")
+ p d.elements["r"].name, d.elements["r/a"].name, d.elements["*"].name, d.elements.to_a.size
+ p d.root.elements["r"]
++
++# A prefix may be used before the same tag declares it, as Inkscape writes its
++# files, beside an attribute of that name without a prefix.
++late = REXML::Document.new('<svg version="1.1" i:version="1.3" xmlns:i="urn:i"/>').root
++puts late.attributes["version"]
++puts late.attributes["i:version"]
++begin
++  REXML::Document.new('<a xmlns:x="u" xmlns:y="u" x:b="1" y:b="2"/>')
++rescue REXML::ParseException => e
++  puts e.message.lines.first
++end
+diff --git a/packages/rexml/test/rexml_namespaces.rb.expected b/packages/rexml/test/rexml_namespaces.rb.expected
+index d95f3c0a..66295b2f 100644
+--- a/packages/rexml/test/rexml_namespaces.rb.expected
++++ b/packages/rexml/test/rexml_namespaces.rb.expected
+@@ -17,3 +17,6 @@ nil
+ "r"
+ 1
+ nil
++1.1
++1.3
++Namespace conflict in adding attribute "b": Prefix "x" = "u" and prefix "y" = "u"
