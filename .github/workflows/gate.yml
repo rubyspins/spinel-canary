@@ -4,7 +4,7 @@ name: Upstream gates
 # TEST_SHARD and RUBYSPEC_SHARD. `verdict` checks that no slice is missing.
 on:
   push:
-    branches: [ci/fork-gates-1228-1]
+    branches: [ci/fork-gates-1228-2]
 permissions:
   contents: read
 env:
@@ -23,8 +23,8 @@ jobs:
       matrix:
         # NAME@BASE; NAME is patches/NAME.patch, or `unmodified`
         fix:
-          - promote-arrays@82df19603efd936e8d1dfa2d4b9fee91639f935d
-          - unmodified@82df19603efd936e8d1dfa2d4b9fee91639f935d
+          - fork-declared-hash@8e3f59eafd2482d3e63a660d732e7c95b9dfddf5
+          - unmodified@8e3f59eafd2482d3e63a660d732e7c95b9dfddf5
         leg: [test-1, test-2, test-3, spec-1, spec-2, spec-3, spec-4, props, rest, promote-1, promote-2, promote-3, promote-4]
     env:
       FIXAT: ${{ matrix.fix }}
@@ -38,7 +38,7 @@ jobs:
           echo "BASE=${FIXAT#*@}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
         with:
-          repository: matz/spinel
+          repository: rubyspins/spinel
           ref: ${{ env.BASE }}
           path: spinel
           fetch-depth: 2
