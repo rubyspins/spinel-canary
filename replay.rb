@@ -9,14 +9,15 @@ module Canary
   }
   def self.replays
     CASES.map do |sha, projects|
-      snapshot = {"fork"=>sha, "gems"=>HISTORY.slice(*projects), "replay"=>true}
+      snapshot = { "fork" => sha, "gems" => HISTORY.slice(*projects), "replay" => true }
       builds, checks = jobs(snapshot, ["baseline"], [OS.first])
-      {"prefix"=>sha[0,10], "snapshot"=>snapshot, "builds"=>builds, "checks"=>checks}
+      { "prefix" => sha[0, 10], "snapshot" => snapshot, "builds" => builds, "checks" => checks }
     end
   end
 
   def self.expected?(prefix, repo, results)
     return false if results.empty? || results.any? { |r| r["status"] == "infrastructure" }
+
     failures = results.select { |r| r["status"] == "failure" }
     case prefix
     when "855c5f0196"
@@ -44,14 +45,14 @@ if $PROGRAM_NAME == __FILE__
     Canary.replays.each do |row|
       row["checks"].each do |check|
         repo = check["project"]
-        id = "#{row['prefix']}-check-baseline-#{check['os']}-#{repo}"
+        id = "#{row["prefix"]}-check-baseline-#{check["os"]}-#{repo}"
         file = "results/#{id}/checks.json"
         results = File.exist?(file) ? JSON.parse(File.read(file)) : []
         ok = Canary.expected?(row["prefix"], repo, results)
-        puts "#{id}: #{ok ? 'confirmed' : 'unexpected'}"
+        puts "#{id}: #{ok ? "confirmed" : "unexpected"}"
         failed << id unless ok
       end
     end
-    abort "Unconfirmed: #{failed.join(', ')}" unless failed.empty?
+    abort "Unconfirmed: #{failed.join(", ")}" unless failed.empty?
   end
 end

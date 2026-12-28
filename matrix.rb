@@ -13,6 +13,7 @@ module Canary
       raise "bad channel" unless CHANNELS.include?(row["channel"])
       raise "bad repository" unless name.match?(/\A(?:spin-[a-z-]+|spinoff)\z/)
       raise "missing checks" unless row.fetch("checks").any?
+
       PINS.fetch(row["pin"]) if row["pin"]
       row.fetch("dependencies", []).each { |dep| matrix.fetch(dep) }
     end
@@ -24,13 +25,16 @@ module Canary
   def self.channel(name)
     return GEMS.keys if name == "all"
     raise "bad channel" unless CHANNELS.include?(name)
+
     GEMS.select { |_, row| row["channel"] == name }.keys
   end
 
   def self.repin(repo, dir, sha)
     raise "invalid SHA" unless SHA.match?(sha)
+
     kind = GEMS.fetch(repo)["pin"]
     return unless kind
+
     path, pattern = PINS.fetch(kind)
     file = File.join(dir, path)
     if kind == "file"
@@ -39,6 +43,7 @@ module Canary
     end
     source = File.read(file)
     raise "expected one pin in #{path}" unless source.scan(pattern).one?
+
     old = source[pattern]
     File.write(file, source.sub(pattern, sha))
     paths = [path]
@@ -47,19 +52,21 @@ module Canary
     update = lambda do |relative, &block|
       full = File.join(dir, relative)
       next unless File.file?(full)
+
       before = File.read(full)
       after = block.call(before)
       next if before == after
+
       File.write(full, after)
       paths << relative
     end
     case repo
     when "spin-road"
       update.call("probes/expected/rack_middleware_warning.txt") do |text|
-        text.gsub("not the pinned #{old[0,12]})", "not the pinned #{sha[0,12]})")
+        text.gsub("not the pinned #{old[0, 12]})", "not the pinned #{sha[0, 12]})")
       end
       update.call("DEVELOPING.md") do |text|
-        text.gsub(old,sha).gsub("/spinel/tree/#{old[0,10]}", "/spinel/tree/#{sha[0,10]}")
+        text.gsub(old, sha).gsub("/spinel/tree/#{old[0, 10]}", "/spinel/tree/#{sha[0, 10]}")
       end
     end
     paths
