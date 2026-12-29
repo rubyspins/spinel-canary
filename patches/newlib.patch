@@ -1,0 +1,55 @@
+diff --git a/lib/newlib/net/if.h b/lib/newlib/net/if.h
+new file mode 100644
+index 00000000..762f926d
+--- /dev/null
++++ b/lib/newlib/net/if.h
+@@ -0,0 +1,15 @@
++#ifndef SP_NEWLIB_NET_IF_H
++#define SP_NEWLIB_NET_IF_H
++#if __has_include_next(<net/if.h>)
++#include_next <net/if.h>
++#endif
++#include <sys/cdefs.h>
++#ifndef IF_NAMESIZE
++#define IF_NAMESIZE 16
++#endif
++/* libnx has the constants and leaves out the functions */
++_BEGIN_STD_C
++char *if_indextoname(unsigned int, char *);
++unsigned int if_nametoindex(const char *);
++_END_STD_C
++#endif
+diff --git a/lib/newlib/sp_newlib.c b/lib/newlib/sp_newlib.c
+index 67015d76..be7c0036 100644
+--- a/lib/newlib/sp_newlib.c
++++ b/lib/newlib/sp_newlib.c
+@@ -17,6 +17,7 @@
+ #include <sys/socket.h>
+ #include <sys/termios.h>
+ #include <netdb.h>
++#include <net/if.h>
+ 
+ #define SP_NEWLIB_WEAK __attribute__((weak))
+ #define SP_NEWLIB_NOSYS { errno = ENOSYS; return -1; }
+@@ -50,6 +51,8 @@ SP_NEWLIB_WEAK int getgroups(int n, gid_t *g) { (void)n; (void)g; return 0; }
+ SP_NEWLIB_WEAK struct passwd *getpwnam(const char *n) { (void)n; errno = ENOSYS; return NULL; }
+ SP_NEWLIB_WEAK char *crypt(const char *k, const char *s) { (void)k; (void)s; errno = ENOSYS; return NULL; }
+ SP_NEWLIB_WEAK int gethostname(char *b, size_t n) { (void)b; (void)n; SP_NEWLIB_NOSYS }
++SP_NEWLIB_WEAK char *if_indextoname(unsigned int i, char *n) { (void)i; (void)n; errno = ENOSYS; return NULL; }
++SP_NEWLIB_WEAK unsigned int if_nametoindex(const char *n) { (void)n; errno = ENOSYS; return 0; }
+ SP_NEWLIB_WEAK int socketpair(int d, int t, int p, int sv[2]) { (void)d; (void)t; (void)p; (void)sv; SP_NEWLIB_NOSYS }
+ SP_NEWLIB_WEAK void cfmakeraw(struct termios *t) {
+   t->c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+diff --git a/mk/newlib.mk b/mk/newlib.mk
+index d8be0c45..10fd62b8 100644
+--- a/mk/newlib.mk
++++ b/mk/newlib.mk
+@@ -28,6 +28,8 @@ newlib-test: $(SPINEL) $(SPINEL_TIMEOUT)
+ 	  defs=$$(defs_of test/newlib/kernel.rb); \
+ 	  rt "$$defs" && cc1 "$$defs" "$$k" "$$k/k.c" && cc1 "$$defs" "$$k" test/newlib/host.c || ok=0; \
+ 	else echo "newlib-test: FAIL (emission) test/newlib/kernel.rb"; ok=0; fi; \
++	mkdir -p "$$tmp/names/net"; echo '#define IF_NAMESIZE 16' > "$$tmp/names/net/if.h"; \
++	cc1 "$$(defs_of test/newlib/kernel.rb) -I$$tmp/names" "$$tmp/names" lib/sp_net.c || ok=0; \
+ 	if [ $$ok -eq 1 ]; then \
+ 	  link "$$k/k.elf" "$$k"/*.o 2>"$$k/ld.err" || \
+ 	    { echo "newlib-test: FAIL (link) test/newlib/kernel.rb"; grep -m4 'undefined reference\|error' "$$k/ld.err"; ok=0; }; \
