@@ -1,0 +1,162 @@
+diff --git a/lib/spinel_rt.h b/lib/spinel_rt.h
+index df654ef0..58dcb07e 100644
+--- a/lib/spinel_rt.h
++++ b/lib/spinel_rt.h
+@@ -7229,15 +7229,21 @@ static SP_O0_INLINE const char *sp_poly_elem_s(sp_RbVal v) {
+    to the variant's kind ("z" stored as 0). A typed key or value has no nil:
+    a hash that stores one is poly (the analysis widens it). */
+ SP_NORETURN SP_COLD void sp_raise_typed_hash_part(sp_RbVal v, const char *part, const char *kind);   /* lib/sp_poly_cold.c */
+-static SP_O0_INLINE sp_int sp_poly_hval_i(sp_RbVal v) {
++/* A promoted Integer can still fit a word, including INTPTR_MIN
++   whose magnitude keeps it boxed as a Bignum. */
++static SP_O0_INLINE sp_int sp_poly_hash_integer(sp_RbVal v, const char *part) {
+   if (v.tag == SP_TAG_INT) return v.v.i;
+-  sp_raise_typed_hash_part(v, "value", "Integer");
++  if (v.tag == SP_TAG_BIGINT && sp_bigint_fits_int((sp_Bigint *)v.v.p))
++    return (sp_int)sp_bigint_to_int((sp_Bigint *)v.v.p);
++  sp_raise_typed_hash_part(v, part, "Integer");
++}
++static SP_O0_INLINE sp_int sp_poly_hval_i(sp_RbVal v) {
++  return sp_poly_hash_integer(v, "value");
+ }
+ /* ...with its nil, for the store that keeps one (DESIGN.md D3b-ii) */
+ static SP_O0_INLINE sp_oint sp_poly_hval_oi(sp_RbVal v) {
+-  if (v.tag == SP_TAG_INT) return sp_oint_of(v.v.i);
+   if (v.tag == SP_TAG_NIL) return sp_oint_nil();
+-  sp_raise_typed_hash_part(v, "value", "Integer");
++  return sp_oint_of(sp_poly_hval_i(v));
+ }
+ static SP_O0_INLINE sp_float sp_poly_hval_f(sp_RbVal v) {
+   if (v.tag == SP_TAG_FLT) return v.v.f;
+@@ -7250,8 +7256,7 @@ static sp_strelem sp_poly_hval_e(sp_RbVal v) {
+   sp_raise_typed_hash_part(v, "value", "String");
+ }
+ static SP_O0_INLINE sp_int sp_poly_hkey_i(sp_RbVal v) {
+-  if (v.tag == SP_TAG_INT) return v.v.i;
+-  sp_raise_typed_hash_part(v, "key", "Integer");
++  return sp_poly_hash_integer(v, "key");
+ }
+ /* An Integer-keyed table's lookup key from a Bignum slot or a boxed value:
+    the Integer when an sp_int holds it, else the nil key no entry matches */
+diff --git a/src/analyze_pass.c b/src/analyze_pass.c
+index 2eedda5e..9e7b5bc5 100644
+--- a/src/analyze_pass.c
++++ b/src/analyze_pass.c
+@@ -9691,6 +9691,31 @@ static int ivar_hash_declared(Compiler *c, int cls, const char *nm, HashDeclWalk
+   }
+   return 0;
+ }
++/* Count expanded elements up to the requested position. An unknown
++   length cannot establish a declaration for any following element.
++   Bound repeated expansion of self-referential or shared arrays. */
++static int hash_decl_element(Compiler *c, const int *ev, int en, int *at, int *budget) {
++  const NodeTable *nt = c->nt;
++  for (int i = 0; i < en && *at >= 0; i++) {
++    if (nt_kind(nt, ev[i]) != NK_SplatNode) {
++      if ((*at)-- == 0) return ev[i];
++      continue;
++    }
++    int expr = nt_ref(nt, ev[i], "expression");
++    if (expr < 0 || --*budget < 0) { *at = -1; break; }
++    ContainerLiterals lits = { .or_writes = 1 };
++    container_literals(c, expr, &lits, 0);
++    int found = -1;
++    if (lits.count == 1 && nt_kind(nt, lits.items[0]) == NK_ArrayNode) {
++      int n = 0;
++      const int *items = nt_arr(nt, lits.items[0], "elements", &n);
++      found = hash_decl_element(c, items, n, at, budget);
++    } else *at = -1;
++    free_container_literals(&lits);
++    if (found >= 0) return found;
++  }
++  return -1;
++}
+ /* A splat can supply a declared Hash through an Array held in a local.
+    Use the element at the layout's index, or ask the gather which elements
+    can reach the parameter after expanding this literal. */
+@@ -9709,7 +9734,11 @@ static void hash_decl_splat(Compiler *c, Scope *m, const int *av, const ArgLayou
+       if (!en) continue;
+       if (!L->gather || (L->from[pi] == ARG_ELEM && !nt_argv_has_splat(nt, av, s))) {
+         int at = L->arg[pi] - (L->gather ? s : 0);
+-        if (at >= 0 && at < en) hash_decl_add(c, w, ev[at]);
++        if (at >= 0 && nt_argv_has_splat(nt, ev, en)) {
++          int budget = HAND_ON_LEVELS;
++          int item = hash_decl_element(c, ev, en, &at, &budget);
++          if (item >= 0) hash_decl_add(c, w, item);
++        } else if (at >= 0 && at < en) hash_decl_add(c, w, ev[at]);
+         continue;
+       }
+       int n = L->pos_argc - 1 + en;
+@@ -9796,6 +9825,11 @@ static int boxed_may_be_word(Compiler *c, int v, TyKind side) {
+   int fit = 0, how = side == TY_INT && v >= 0 ? boxed_store_of(c, v, &fit) : BOXED_STORE_NONE;
+   return side == TY_INT && (how != BOXED_STORE_KIND || fit == TY_INT);
+ }
++static int declared_store_side(Compiler *c, int node, TyKind actual, TyKind side) {
++  if (actual == TY_BIGINT) return side == TY_INT;
++  if (actual == TY_POLY) return boxed_may_be_word(c, node, side);
++  return actual == side;
++}
+ /* Record index-write widening on a typed hash method parameter `lv`. */
+ static int iwcu_param_hash_store(Compiler *c, Scope *lsc, LocalVar *lv, const IwcuStore *st) {
+   TyKind kt = st->kt, vt = st->vt;
+@@ -9813,8 +9847,8 @@ static int iwcu_param_hash_store(Compiler *c, Scope *lsc, LocalVar *lv, const Iw
+   /* A literal shift can reach the store as a Bignum directly, without
+      passing through a boxed slot. Check it at the store as well. */
+   if (g_promote_mode && !st->is_merge && !lv->push_widened && (kt == TY_BIGINT || vt == TY_BIGINT) &&
+-      (kt == TY_BIGINT ? ty_hash_key(lv->type) == TY_INT : kt == ty_hash_key(lv->type)) &&
+-      (vt == TY_BIGINT ? ty_hash_val(lv->type) == TY_INT : vt == ty_hash_val(lv->type)) &&
++      declared_store_side(c, st->knode, kt, ty_hash_key(lv->type)) &&
++      declared_store_side(c, st->vnode, vt, ty_hash_val(lv->type)) &&
+       param_may_hold_declared_hash(c, lsc, lv->name)) return 0;
+   if (!st->is_merge && (kt == TY_POLY || vt == TY_POLY)) {
+     TyKind own = lv->type;
+diff --git a/test/promote_declared_hash_boundary.rb b/test/promote_declared_hash_boundary.rb
+new file mode 100644
+index 00000000..837118ef
+--- /dev/null
++++ b/test/promote_declared_hash_boundary.rb
+@@ -0,0 +1,35 @@
++# spinel: int64
++# spinel: not-cruby -- a declared Integer Hash checks both sides of a store
++class Bounds
++  # @rbs @h: Hash[Integer, Integer]
++
++  def initialize
++    @h = {0 => 0}
++  end
++
++  def wide_value(h, k)
++    h[[k, nil][0]] = 1 << 70
++  rescue TypeError
++    :wide_value
++  end
++
++  def wide_key(h, v)
++    h[1 << 70] = [v, nil][0]
++  rescue TypeError
++    :wide_key
++  end
++
++  def minimum(h)
++    big = 2**65
++    min = big - big - 9223372036854775807 - 1
++    h[min] = min
++  end
++
++  def run
++    p wide_value(@h, 1)
++    p wide_key(@h, 2)
++    minimum(@h)
++    p @h
++  end
++end
++Bounds.new.run
+diff --git a/test/promote_declared_hash_boundary.rb.expected b/test/promote_declared_hash_boundary.rb.expected
+new file mode 100644
+index 00000000..efe6c9a9
+--- /dev/null
++++ b/test/promote_declared_hash_boundary.rb.expected
+@@ -0,0 +1,3 @@
++:wide_value
++:wide_key
++{0 => 0, -9223372036854775808 => -9223372036854775808}
